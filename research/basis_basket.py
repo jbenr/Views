@@ -414,13 +414,15 @@ def study(root: str, curve: str | None = None, lookback: int = 252) -> dict:
                    ).with_columns((pl.col("net_32") - pl.col("model_32")).alias("rich_32")
                    ).sort("implied_repo", descending=True, nulls_last=True)
     ctd = bonds.row(0, named=True)
+    blend_dv01 = float((bonds["p_ctd"] * bonds["dv01_cf_usd"]).sum())
     return dict(
         root=root, curve=curve, lookback=lookback, bonds=bonds, ctd=ctd, moves=moves, days=days,
         unit=unit, crncy=GLOBAL_ROOTS.get(root, "USD"),
         asof=first["ts"], contract=first["contract"], delivery=first["delivery"], fut_px=first["fut_px"],
         financing=first["financing"], expected_future=expected_future, options=options,
         basket_size=load_baskets([root]).filter(pl.col("contract") == first["contract"]).height,
-        blend_dv01=float((bonds["p_ctd"] * bonds["dv01_cf_usd"]).sum()),
+        blend_dv01=blend_dv01,
+        blend_duration=blend_dv01 / (first["fut_px"] * scale) * 1e4,  # % of the futures price per 100bp, in years
         matrix=dict(level=level, curve=slope, ctd=shown, mass=mass, cusips=basket["cusip"].to_list()),
     )
 

@@ -48,7 +48,7 @@ from research.inflation_carry import BREAKEVENS, HORIZONS, carry, carry_table, l
 from research.sofr_ff import AHEADS as SF_AHEADS, LOOKBACKS as SF_LOOKBACKS, study as sofr_ff_study
 from research.cta import TENORS as CTA_TENORS, study as cta_study
 from research.cross_market import (LOOKBACKS as XM_LOOKBACKS, MARKETS as XM_MARKETS, TENORS as XM_TENORS,
-                                   study as cross_market_study)
+                                   future_risk as xm_future_risk, study as cross_market_study)
 from research.basis_basket import (CURVE_CHOICES as BASIS_CURVES, LOOKBACKS as BASIS_LOOKBACKS,
                                    ROOTS as BASIS_ROOTS, new_issue_history, study as basis_study)
 from research.gamma import CFTC_LOOKBACKS as GAMMA_CFTC_LOOKBACKS, study as gamma_study
@@ -2522,11 +2522,13 @@ def basis_view(result: dict) -> html.Div:
 
 
 XM_HEADERS = {
-    "bond": "Bond", "future": "Future", "asof": "As of", "yld": "Yield", "ois": "OIS", "local_asw": "Local ASW",
+    "bond": "Bond", "future": "Future", "fut_duration": "Fut dur (y)", "fut_dv01": "Fut DV01",
+    "fut_asof": "Fut as of", "asof": "As of", "yld": "Yield", "ois": "OIS", "local_asw": "Local ASW",
     "ccbs": "CCBS", "bpv_ratio": "BPV ratio", "usd_asw": "USD ASW", "pickup": "vs UST", "change_20d": "20d chg",
     "z": "z", "half_life": "Half-life (d)", "days": "Days",
 }
-XM_FORMATS = {"yld": "{:.1f}", "ois": "{:.1f}", "local_asw": "{:+.1f}", "ccbs": "{:+.1f}", "bpv_ratio": "{:.3f}",
+XM_FORMATS = {"fut_duration": "{:.2f}", "fut_dv01": "{:,.2f}",
+              "yld": "{:.1f}", "ois": "{:.1f}", "local_asw": "{:+.1f}", "ccbs": "{:+.1f}", "bpv_ratio": "{:.3f}",
               "usd_asw": "{:+.1f}", "pickup": "{:+.1f}", "change_20d": "{:+.1f}", "z": "{:+.2f}", "half_life": "{:.0f}"}
 
 
@@ -2557,8 +2559,16 @@ def cross_market_tab() -> html.Div:
              "level comparison with Bunds is not a richness comparison. No repo specialness or haircut terms.",
              "Closes are local to each market, so one day's change mixes time zones; levels and z-scores are "
              "not affected much. SOFR-based basis swaps start in 2021 (Canada mid-2022), which caps the "
-             "history. Japan is missing until its basis swap is stored. Futures are named only as the way a "
-             "view would be traded; nothing here is a futures price."),
+             "history. Japan is missing until its basis swap is stored. The spreads are the benchmark bonds'; "
+             "nothing here is a futures price."),
+        info("Futures duration",
+             "The future named is how a view would be traded. Fut DV01 is the Basis tab's P(CTD)-weighted "
+             "DV01/CF: each deliverable's DV01 over its conversion factor, weighted by the model's probability "
+             "that it is cheapest to deliver, per contract in the contract's own currency. Fut dur is that over "
+             "the futures price, in years: the percent the future moves for 100bp on its deliverables' yields.",
+             "It is the duration of the bonds the contract delivers, which can be well short of the tenor (TY's "
+             "are near 7 years). Fut as of is the last day the whole basket was priced, which can be before the "
+             "yields' date. Update reprices the baskets. Blank means no future at that tenor."),
     ], className="research-controls")
     return html.Div(style={"padding": "14px 24px"}, children=[
         html.Div(style={"display": "grid", "gridTemplateColumns": "300px minmax(0, 1fr)", "gap": 26,
@@ -2581,9 +2591,12 @@ def cross_market_view(result: dict, market: str, window: str) -> html.Div:
     for column, fmt in XM_FORMATS.items():  # the Treasury has no pick-up over itself
         frame[column] = frame[column].map(lambda v, fmt=fmt: "" if v is None or v != v else fmt.format(v))
     frame.loc[frame["market"] == "US", ["pickup", "change_20d", "z"]] = ""
+    frame["fut_dv01"] = [f"{XM_MARKETS[m][1]} {v}" if v else "" for m, v in zip(frame["market"], frame["fut_dv01"])]
+    frame["fut_asof"] = ["" if day is None else str(day) for day in today["fut_asof"]]
+    unpriced = today.filter((pl.col("future") != "") & pl.col("fut_dv01").is_null())["future"].to_list()
 
     def row_style(column, _value, row):
-        return {**({"textAlign": "left"} if column in ("bond", "future", "asof") else {}),
+        return {**({"textAlign": "left"} if column in ("bond", "future", "fut_asof", "asof") else {}),
                 **({"fontWeight": "bold"} if row["market"] in (market, "US") else {})}
 
     wide = signal.pivot(index="ts", on="market", values="usd_asw").sort("ts").rename(
@@ -2602,6 +2615,8 @@ def cross_market_view(result: dict, market: str, window: str) -> html.Div:
         table(frame, title=f"{tenor}y benchmarks as a spread over USD SOFR · bp · richest first · USD ASW = "
               "(Local ASW − CCBS) × BPV ratio · vs UST = USD ASW less the Treasury's",
               columns=list(XM_HEADERS), headers=XM_HEADERS, cell_style=row_style, table_style=BASIS_TIGHT),
+        *([note(f"No duration for {', '.join(r.strip() for r in unpriced)}: its basket could not be priced.", "bad")]
+          if unpriced else []),
         _png_img(series_chart(one.select("ts", pl.col("pickup").alias(label), pl.col("mean").alias("range mean"),
                                          (pl.col("mean") + 2 * pl.col("sd")).alias("+2 sd"),
                                          (pl.col("mean") - 2 * pl.col("sd")).alias("-2 sd")),
@@ -3239,6 +3254,8 @@ def register_callbacks(app) -> None:
         key = f"{tenor}|{market}|{lookback}|{window}"
         if tab != "xm" or (ctx.triggered_id != "xm-run" and shown == key):
             return no_update, no_update
+        if ctx.triggered_id == "xm-run":  # a window change redraws on the durations already worked out
+            xm_future_risk.cache_clear()
         try:
             return cross_market_view(cross_market_study(int(tenor), int(lookback)), market, window), key
         except Exception as exc:

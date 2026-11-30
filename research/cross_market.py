@@ -19,7 +19,8 @@ The 10-year Canada against the 10-year Treasury is then the difference of their
 USD ASWs: the pick-up a dollar investor earns by owning the Canada, swapped and
 basis swapped, over owning the Treasury swapped. Positive means the Canada is
 cheap to the Treasury. Its z-score against its own history is the signal; futures
-(CN against TY) are how a view on it would be expressed.
+(CN against TY) are how a view on it would be expressed, so each is shown with the
+duration and DV01 its deliverable basket gives it (research.basis_basket).
 
 Simplifications, each against what the book does:
   * benchmark yields, not individual bonds, and the yield less the swap rate, not a
@@ -36,10 +37,13 @@ Japan is left out until its SOFR basis swap is stored.
 
 from __future__ import annotations
 
+import datetime as dt
+import functools
 import sys
 
 import polars as pl
 
+from research import basis_basket
 from stats import half_life, ou_zscore
 from utils.helpers import query_db
 from utils.rates import annual_yield, swap_annuity, usd_asset_swap_spread
@@ -59,7 +63,7 @@ MARKETS = {
 OIS = {"USD": "USOSFR{} Curncy", "CAD": "CDSO{} Curncy", "EUR": "EESWE{} Curncy", "GBP": "BPSWS{} Curncy"}
 CCBS = {"CAD": "CDXOQQ{} Curncy", "EUR": "EUXOQQ{} Curncy", "GBP": "BPXOQQ{} Curncy"}
 FUTURES = {"US": {2: "TU", 5: "FV", 10: "TY", 30: "US"}, "CA": {2: "CV", 5: "XQ", 10: "CN"},
-           "DE": {2: "DU", 5: "OE", 10: "RX", 30: "UB"}, "FR": {10: "OAT"}, "IT": {2: "BTS", 10: "IK"}, "GB": {10: "G"}}
+           "DE": {2: "DU", 5: "OE", 10: "RX", 30: "UB"}, "FR": {10: "OAT"}, "IT": {2: "BTS", 10: "IK"}, "GB": {10: "G "}}
 
 
 def load_quotes(tenor: int, start: str = START) -> pl.DataFrame:
@@ -102,18 +106,42 @@ def with_signal(spreads: pl.DataFrame, lookback: int) -> pl.DataFrame:
         pl.col("pickup").map_batches(lambda s: ou_zscore(s, lookback)).over("market").alias("z"))
 
 
-def snapshot(signal: pl.DataFrame, tenor: int) -> pl.DataFrame:
-    """One row per market on its latest day, with the pick-up's half-life over the sample."""
+@functools.lru_cache(maxsize=32)
+def future_risk(root: str, day: dt.date) -> dict:
+    """What the basis model says a contract carries: each deliverable's DV01 / conversion factor
+    weighted by its probability of being cheapest to deliver, per contract in its own currency,
+    and that over the futures price as a duration in years. `day` only keys the cache to the day."""
+    basket = basis_basket.study(root)
+    return dict(fut_duration=basket["blend_duration"], fut_dv01=basket["blend_dv01"], fut_asof=basket["asof"])
+
+
+def futures_risk(tenor: int) -> dict[str, dict]:
+    """`future_risk` per contract at the tenor. A root whose basket cannot be priced is left out."""
+    out = {}
+    for root in [f[tenor] for f in FUTURES.values() if tenor in f]:
+        try:
+            out[root] = future_risk(root, dt.date.today())
+        except Exception:
+            continue
+    return out
+
+
+def snapshot(signal: pl.DataFrame, tenor: int, risk: dict[str, dict]) -> pl.DataFrame:
+    """One row per market on its latest day, with its future's modelled duration and the pick-up's
+    half-life over the sample."""
+    unpriced = dict(fut_duration=None, fut_dv01=None, fut_asof=None)
     rows = []
     for (market,), part in signal.group_by("market", maintain_order=True):
         last = part.row(-1, named=True)
+        root = FUTURES[market].get(tenor, "")
         rows.append(dict(
-            market=market, bond=MARKETS[market][0], future=FUTURES[market].get(tenor, ""), asof=last["ts"],
+            market=market, bond=MARKETS[market][0], future=root, **risk.get(root, unpriced), asof=last["ts"],
             yld=last["yld"], ois=last["ois"], local_asw=last["local_asw"], ccbs=last["ccbs"],
             bpv_ratio=last["bpv_ratio"], usd_asw=last["usd_asw"], pickup=last["pickup"],
             change_20d=last["pickup"] - part["pickup"][-21] if part.height > 21 else None, z=last["z"],
             half_life=half_life(part["pickup"]) if market != "US" else None, days=part.height))
-    return pl.DataFrame(rows).sort("usd_asw")
+    return pl.DataFrame(rows, schema_overrides={"fut_duration": pl.Float64, "fut_dv01": pl.Float64,
+                                                "fut_asof": pl.Date}).sort("usd_asw")
 
 
 def study(tenor: int = 10, lookback: int = 252, start: str = START) -> dict:
@@ -121,9 +149,9 @@ def study(tenor: int = 10, lookback: int = 252, start: str = START) -> dict:
     quotes = load_quotes(tenor, start)
     spreads = usd_spreads(quotes, tenor)
 
-    # the pick-up over the Treasury against its own range
+    # the pick-up over the Treasury against its own range, and what each future carries
     signal = with_signal(spreads, lookback)
-    today = snapshot(signal, tenor)
+    today = snapshot(signal, tenor, futures_risk(tenor))
     return dict(tenor=tenor, lookback=lookback, signal=signal, today=today)
 
 
