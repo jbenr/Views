@@ -57,8 +57,12 @@ html[data-theme="dark"] .themed .tab.tab--selected {
     border-top-color: var(--theme-accent) !important;
     font-weight: 700 !important;
 }
-/* not !important: a cell's own fill (P&L heatmaps, scores) keeps its colour under the row hover */
-html[data-theme="dark"] .themed .viz-table tbody tr:hover > td { background: var(--theme-hover); }
+/* a cell's own fill (P&L heatmaps, scores) shows through the row hover: only the see-through
+   layer over it is !important; more than about 40% makes the dark numbers hard to read */
+html[data-theme="dark"] .themed .viz-table tbody tr:hover > td {
+    background: var(--theme-hover);
+    background-image: linear-gradient(color-mix(in srgb, var(--theme-hover) 30%, transparent) 0 0) !important;
+}
 html[data-theme="dark"] .themed .viz-th-sortable:hover { background: var(--theme-hover) !important; }
 
 /* Neutral inline colours the Python layouts write (TEXT, PANEL, BORDER, white);
