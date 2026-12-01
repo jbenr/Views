@@ -57,7 +57,8 @@ html[data-theme="dark"] .themed .tab.tab--selected {
     border-top-color: var(--theme-accent) !important;
     font-weight: 700 !important;
 }
-html[data-theme="dark"] .themed .viz-table tbody tr:hover > td { background: var(--theme-hover) !important; }
+/* not !important: a cell's own fill (P&L heatmaps, scores) keeps its colour under the row hover */
+html[data-theme="dark"] .themed .viz-table tbody tr:hover > td { background: var(--theme-hover); }
 html[data-theme="dark"] .themed .viz-th-sortable:hover { background: var(--theme-hover) !important; }
 
 /* Neutral inline colours the Python layouts write (TEXT, PANEL, BORDER, white);
@@ -71,7 +72,6 @@ html[data-theme="dark"] .themed [style*="background-color: rgb(245, 245, 245)"] 
 html[data-theme="dark"] .themed [style*="rgb(220, 220, 220)"] { border-color: var(--theme-border) !important; }
 /* Heatmap cells keep their existing fill/ink pairing, including pale P&L fills. */
 html[data-theme="dark"] .themed .viz-table td[style*="background: rgb("][style*="color: rgb(51, 51, 51)"]:not([style*="background: rgb(255, 255, 255)"]) { color: #333333 !important; }
-html[data-theme="dark"] .themed .viz-table tbody tr:hover > td[style*="background: rgb("][style*="color: rgb(51, 51, 51)"] { color: var(--theme-text) !important; }
 
 /* research-bench pieces (research_app.css) */
 html[data-theme="dark"] .themed .research-section { border-top-color: var(--theme-border); }
