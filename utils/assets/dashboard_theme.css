@@ -16,11 +16,6 @@
     font-size: 30px !important;
     letter-spacing: 0 !important;
 }
-html[data-theme="dark"] .sd-app .research-app-title {
-    /* A fine gold edge keeps the burgundy lettering clear without a badge. */
-    -webkit-text-stroke: 0.4px #edc773;
-    paint-order: stroke fill;
-}
 html[data-theme="dark"] .sd-app :is(.sd-row-legend, .sd-k, .sd-deep-tab) {
     background: var(--theme-raised) !important;
     color: var(--theme-text) !important;
@@ -65,12 +60,27 @@ html:not([data-theme="dark"]) .sd-app button:not(.sd-sort):not(:where(.dash-drop
     background: #B84A00 !important;
     border-color: #B84A00 !important;
 }
+/* Dark: no grey edge on the burgundy buttons. theme.css gives every button the theme border;
+   a transparent one shows the button's own fill, as light mode's orange border matches its fill.
+   The Deep Dive tabs keep their tab edges, as in light mode. */
+html[data-theme="dark"] .sd-app.themed button:not(.sd-sort):not(.sd-deep-tab):not(:where(.dash-dropdown, .dash-dropdown *, .dash-dropdown-content, .dash-dropdown-content *)) {
+    border-color: transparent !important;
+}
 .sd-app button:not(:where(.dash-dropdown, .dash-dropdown *, .dash-dropdown-content, .dash-dropdown-content *)):disabled { opacity: 0.55; cursor: default; }
 .sd-app button:not(:where(.dash-dropdown, .dash-dropdown *, .dash-dropdown-content, .dash-dropdown-content *)):focus-visible { outline: 2px solid #ffcc33; outline-offset: 2px; }
+/* Dark: the Deep Dive view tabs take the light theme's tab shape (below) in dark mode's colours. */
+html[data-theme="dark"] .sd-app button.sd-deep-tab:not(.sd-sort) {
+    border-bottom: 0 !important;
+    border-radius: 6px 6px 0 0;
+    font-weight: bold;
+}
 html[data-theme="dark"] .sd-app .sd-deep-tab[aria-pressed="true"] {
     background: #773141 !important;
     color: var(--theme-accent) !important;
     border-top-color: var(--theme-accent) !important;
+    border-top-width: 3px !important;
+    margin-bottom: -1px;
+    padding-bottom: 7px;
     font-weight: 700 !important;
 }
 /* Light theme: the Deep Dive view tabs look like the folder tabs above them (grey,

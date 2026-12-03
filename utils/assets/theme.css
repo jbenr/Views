@@ -55,6 +55,8 @@ html[data-theme="dark"] .themed .tab.tab--selected {
     color: var(--theme-accent) !important;
     background: var(--theme-accent-bg) !important;
     border-top-color: var(--theme-accent) !important;
+    /* the open tab's bottom edge is its own fill, as in light mode, so no line runs under it */
+    border-bottom-color: var(--theme-accent-bg) !important;
     font-weight: 700 !important;
 }
 /* a cell's own fill (P&L heatmaps, scores) shows through the row hover: only the see-through
