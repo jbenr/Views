@@ -24,7 +24,7 @@ html[data-theme="dark"] .sd-app :is(.sd-kv, .sd-row-body) {
     background: var(--theme-surface) !important;
     color: var(--theme-text) !important;
 }
-html[data-theme="dark"] .sd-app :is(.sd-sheet, .sd-row, .sd-row-body, .sd-row-legend, .sd-kv, .sd-kv span, .sd-detail-cell, .sd-row-head > span, .sd-row-head::before, .sd-row-legend > span, .sd-h, .sd-fold, .sd-deep-tabs, .sd-deep-tab) {
+html[data-theme="dark"] .sd-app :is(.sd-sheet, .sd-row, .sd-row-body, .sd-row-legend, .sd-row-total, .sd-row-total > span, .sd-kv, .sd-kv span, .sd-detail-cell, .sd-row-head > span, .sd-row-head::before, .sd-row-legend > span, .sd-h, .sd-fold, .sd-deep-tabs, .sd-deep-tab) {
     border-color: var(--theme-border) !important;
 }
 html[data-theme="dark"] .sd-app .sd-modal-box { background: var(--theme-surface); border-color: var(--theme-border-strong); }

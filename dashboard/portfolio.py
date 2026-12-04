@@ -1,36 +1,28 @@
-"""The IBKR account on the Portfolio tab: the broker's balances, positions, orders and fills as plain tables."""
+"""The IBKR account at the top of the Portfolio tab: the connection, and the account's value
+with its margin folded beneath. What it holds is under POSITIONS, by signal, and its orders
+and fills under ORDERS (dashboard.trades)."""
+import time
 from decimal import Decimal, InvalidOperation
 
 import pandas as pd
 from dash import Input, Output, State, ctx, dcc, html, no_update
 
-from dashboard.sheet import grid_table, heading, kv, kv_range
+from dashboard.sheet import grid_table, heading
 from execution.journal import TradeJournal
 from execution.portfolio import fetch_snapshot
-from execution.grouping import group_positions
 from execution.session import BUSY, Session
 from utils.research_app import shimmer_loader
 
 SESSION = Session()  # the dashboard's one broker connection; it dies with the server process
 
 
-ACCOUNT_STATS = [
-    ("NetLiquidation", "AUM (net liquidation)"),
-    ("InitMarginReq", "initial margin"),
-    ("MaintMarginReq", "maintenance margin"),
-]
-FORWARD_STATS = [
-    ("FullInitMarginReq", "full initial margin"),
-    ("FullMaintMarginReq", "full maintenance margin"),
-    ("LookAheadInitMarginReq", "look-ahead initial margin"),
-    ("LookAheadMaintMarginReq", "look-ahead maintenance margin"),
-]
-POSITION_COLS = {"symbol": "Symbol", "quantity": "Qty", "avg_cost": "Avg cost", "current_price": "Price",
-                 "unrealized_pnl": "Unrealized P&L", "currency": "Ccy", "activity": "Last trade (UTC)"}
-ORDER_COLS = {"symbol": "Symbol", "action": "Side", "quantity": "Qty", "status": "Status", "filled": "Filled",
-              "remaining": "Remaining", "avg_fill_price": "Avg fill", "strategy": "Signal"}
-FILL_COLS = {"time": "Time", "symbol": "Symbol", "side": "Side", "quantity": "Qty", "price": "Price",
-             "strategy": "Signal"}
+ACCOUNT_HEADERS = {"account": "Account", "as_of": "Snapshot (UTC)", "aum": "AUM (net liquidation)",
+                   "pnl": "Unrealized P&L"}
+MARGIN_HEADERS = {"basis": "", "initial": "Initial margin", "maintenance": "Maintenance margin"}
+# each margin row's IBKR tags: initial, maintenance
+MARGIN_ROWS = {"now": ("InitMarginReq", "MaintMarginReq"),
+               "full": ("FullInitMarginReq", "FullMaintMarginReq"),
+               "look-ahead": ("LookAheadInitMarginReq", "LookAheadMaintMarginReq")}
 GAIN, LOSS, BUSY_COLOUR = "#27AE60", "#E74C3C", "#D35400"
 
 
@@ -53,100 +45,52 @@ def _account_value(balances, tag):
     return " / ".join(dict.fromkeys(values)) or "—"
 
 
-def _account_range(balances, stats):
-    return kv_range([kv(label, _account_value(balances, tag)) for tag, label in stats])
-
-
-def _number(value, precision):
-    return f"{value:,.{precision}f}" if value is not None else "—"
-
-
-def _text_left(columns):
-    """Cell style: the named columns read as text (left), the rest as numbers."""
-    def style(column, _value, _row):
-        return {"textAlign": "left"} if column in columns else None
-    return style
-
-
-def _records_table(rows, columns):
-    """Broker rows as a gridded table of the chosen columns; a plain line when there are none."""
-    if not rows:
-        return html.Div("none", className="sd-note")
-    frame = pd.DataFrame([{c: "" if r.get(c) is None else str(r.get(c)) for c in columns} for r in rows])
-    return grid_table(frame, columns=list(columns), headers=columns,
-                      cell_style=_text_left({"symbol", "action", "status", "strategy", "time", "side"}))
-
-
-def _positions_table(groups):
-    """Every position in one table; the trade-activity group it was inferred into is a column."""
-    rows = []
-    for stamp, positions in groups:
-        for p in positions:
-            rows.append({
-                "symbol": p["symbol"], "quantity": p["quantity"], "avg_cost": _number(p.get("avg_cost"), 4),
-                "current_price": _number(p.get("current_price"), 4),
-                "unrealized_pnl": _number(p.get("unrealized_pnl"), 2), "currency": p.get("currency", ""),
-                "activity": f"{stamp:%Y-%m-%d %H:%M}" if stamp else "—", "_pnl": p.get("unrealized_pnl"),
-            })
-    if not rows:
-        return html.Div("none", className="sd-note")
-
-    def style(column, _value, row):
-        if column in ("symbol", "currency", "activity"):
-            return {"textAlign": "left", **({"fontWeight": "bold"} if column == "symbol" else {})}
-        if column == "unrealized_pnl" and row["_pnl"]:
-            return {"color": GAIN if row["_pnl"] > 0 else LOSS, "fontWeight": "bold"}
-        return None
-
-    return grid_table(pd.DataFrame(rows), columns=list(POSITION_COLS), headers=POSITION_COLS, cell_style=style)
+def _unrealized(positions):
+    """IBKR's unrealized P&L on everything held, per currency (never added across them), and
+    its sign; '—' when nothing is held."""
+    totals = {}
+    for p in positions:
+        if p.get("unrealized_pnl") is not None:
+            currency = p.get("currency") or ""
+            totals[currency] = totals.get(currency, 0.0) + float(p["unrealized_pnl"])
+    text = " / ".join(f"{value:+,.2f} {currency}".strip() for currency, value in totals.items()) or "—"
+    return text, sum(totals.values()) if len(totals) == 1 else None
 
 
 def _summary():
-    """The account at the top of the page: who, as of when, what it is worth, what it has posted."""
+    """The account at the top of the page: who, as of when, what it is worth and has made on
+    what it holds, then its margin, folded."""
     snapshot = TradeJournal().latest_snapshot()
     if not snapshot:
         return [html.Div("No broker snapshot yet. Connect IBKR for the account's value.", className="sd-note")]
     balances = snapshot.get("balances", [])
+    pnl_text, pnl = _unrealized(snapshot.get("positions", []))
+    account = pd.DataFrame([dict(account=snapshot["account"], as_of=str(snapshot["as_of"])[:19].replace("T", " "),
+                                 aum=_account_value(balances, "NetLiquidation"), pnl=pnl_text)])
+    margin = pd.DataFrame([dict(basis=basis, initial=_account_value(balances, initial),
+                                maintenance=_account_value(balances, maintenance))
+                           for basis, (initial, maintenance) in MARGIN_ROWS.items()])
+
+    def account_style(column, _value, _row):
+        if column == "pnl" and pnl:
+            return {"color": GAIN if pnl > 0 else LOSS, "fontWeight": "bold"}
+        return {"textAlign": "left"} if column in ("account", "as_of") else None
+
+    def margin_style(column, _value, _row):
+        return {"textAlign": "left"} if column == "basis" else None
+
     return [
         *[html.Div(w, role="status", className="sd-note", style={"color": "#D35400"})
           for w in snapshot.get("warnings", [])],
-        kv_range([kv("account", snapshot["account"]),
-                  kv("snapshot", str(snapshot["as_of"])[:19].replace("T", " "), "UTC"),
-                  *[kv(label, _account_value(balances, tag)) for tag, label in ACCOUNT_STATS]]),
-    ]
-
-
-def _content():
-    """What the broker holds and has done, below the signals' sections."""
-    journal = TradeJournal()
-    snapshot = journal.latest_snapshot()
-    if not snapshot:
-        return []
-    balances = snapshot.get("balances", [])
-    refs = {r["order_ref"]: r["signal_id"] for r in journal.records("intent")}
-
-    def attributed(records):
-        return [dict(r, strategy=refs.get(r.get("order_ref"), "unattributed")) for r in records]
-
-    fills = journal.saved_fills(snapshot["account"]) + snapshot.get("fills", [])
-    return [
-        heading("BROKER POSITIONS", "what IBKR holds, not yet tied to a signal · P&L is IBKR's unrealized P&L at "
-                                    "refresh · average cost and price in the same units"),
-        _positions_table(group_positions(snapshot["positions"], fills)),
-        html.Details([html.Summary("FULL AND LOOK-AHEAD MARGIN"),
-                      html.Div([_account_range(balances, FORWARD_STATS),
-                                html.Div("Full figures exclude intraday credits; look-ahead figures reflect the next "
-                                         "margin change.", className="sd-note")], className="sd-fold-body")],
-                     className="sd-fold sd-fold--quiet"),
-        heading("OPEN ORDERS"),
-        _records_table(attributed(snapshot["orders"]), ORDER_COLS),
-        heading("RECENT COMPLETED ORDERS"),
-        _records_table(attributed(snapshot["completed_orders"]), ORDER_COLS),
-        heading("RECENT FILLS"),
-        _records_table(attributed(snapshot["fills"]), FILL_COLS),
-        html.Div("Last trade is the latest reported activity for the position, grouped within 2 minutes: an inferred "
-                 "group, not a confirmed opening trade or strategy. Broker history is limited to what TWS returns.",
-                 className="sd-note", style={"marginTop": 8}),
+        grid_table(account, columns=list(ACCOUNT_HEADERS), headers=ACCOUNT_HEADERS, cell_style=account_style),
+        html.Details([
+            html.Summary("MARGIN"),
+            html.Div([
+                grid_table(margin, columns=list(MARGIN_HEADERS), headers=MARGIN_HEADERS, cell_style=margin_style),
+                html.Div("Full figures exclude intraday credits; look-ahead figures reflect the next margin change.",
+                         className="sd-note"),
+            ], className="sd-fold-body"),
+        ], className="sd-fold"),
     ]
 
 
@@ -164,34 +108,33 @@ def _connection(status):
     return "Connect IBKR", " · ".join(filter(None, ["not connected", detail])), True
 
 
-def layout():
+def layout(controls=()):
+    """The account section: connect and refresh, with ``controls`` (the paper/live switch) at
+    the right of the same bar, then the account's value and its margin."""
     config = SESSION.config()
     status = SESSION.status()
     label, text, idle = _connection(status)
     return html.Div([
         heading("ACCOUNT (IBKR)", f"orders go to a paper account only · {config.host}:{config.port} "
                                   f"client {config.client_id}"),
-        html.Div(className="sd-bar", children=[
+        html.Div(className="sd-bar sd-account-bar", children=[
             html.Button(label, id="ibkr-connect", className="ref-btn sd-btn"),
             html.Button("Refresh IBKR", id="ibkr-refresh", className="ref-btn sd-btn"),
             html.Div(text, id="ibkr-status", role="status", className="sd-note"),
             html.Div(id="ibkr-message", role="status", className="sd-note"),
+            *controls,
         ]),
         # ticks only while a connection is up or being made; the snapshot stamp it last drew
         dcc.Interval(id="ibkr-poll", interval=2000, disabled=idle),
         dcc.Store(id="ibkr-drawn", data=status["snapshot"]),
-        html.Div(id="ibkr-summary", children=_summary()),
+        dcc.Store(id="ibkr-updated"),  # set on every redraw below; POSITIONS and ORDERS follow it
+        dcc.Loading(
+            html.Div(id="ibkr-summary", children=_summary()),
+            custom_spinner=shimmer_loader(image="guy.png"),
+            overlay_style={"visibility": "visible"},
+            parent_className="dashboard-portfolio-loader",
+        ),
     ])
-
-
-def broker_layout():
-    """The broker's own positions, orders and fills: the foot of the page."""
-    return dcc.Loading(
-        html.Div(id="ibkr-content", children=_content()),
-        custom_spinner=shimmer_loader(image="guy.png"),
-        overlay_style={"visibility": "visible"},
-        parent_className="dashboard-portfolio-loader",
-    )
 
 
 def register_callbacks(app):
@@ -209,12 +152,12 @@ def register_callbacks(app):
         # a new snapshot stamp redraws the tables below; the tick alone never does
         return *_connection(status), status["snapshot"] if status["snapshot"] != drawn else no_update
 
-    @app.callback(Output("ibkr-summary", "children"), Output("ibkr-content", "children"),
-                  Output("ibkr-message", "children"),
+    @app.callback(Output("ibkr-summary", "children"), Output("ibkr-message", "children"),
+                  Output("ibkr-updated", "data"),
                   Input("ibkr-refresh", "n_clicks"), Input("ibkr-drawn", "data"), prevent_initial_call=True)
     def update(_refresh, _drawn):
         if ctx.triggered_id != "ibkr-refresh":
-            return _summary(), _content(), ""
+            return _summary(), "", time.time()
         try:
             if SESSION.state == "connected":
                 SESSION.refresh()
@@ -224,4 +167,4 @@ def register_callbacks(app):
                 message = "Snapshot refreshed. Broker connection closed."
         except Exception as exc:
             message = f"Refresh/action failed ({type(exc).__name__}): {exc}. Previous snapshot retained."
-        return _summary(), _content(), message
+        return _summary(), message, time.time()

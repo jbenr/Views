@@ -121,19 +121,27 @@ def test_durable_flags_and_snapshot_history(tmp_path):
     assert journal.records("intent")[0]["status"] == "pending_review"
 
 
-def test_position_time_groups_use_latest_fill_and_fixed_window():
-    from execution.grouping import group_positions
-    positions = [dict(con_id=i) for i in range(1, 6)]
-    fills = [dict(con_id=1, time="2026-11-04 14:00:00+00:00"),
-             dict(con_id=1, time="2026-11-04 15:00:00+00:00"),
-             dict(con_id=2, time="2026-11-04 10:59:00-04:00"),
-             dict(con_id=3, time="2026-11-04 14:57:00+00:00"),
-             dict(con_id=4, time="invalid"),
-             dict(con_id=5, time="2026-11-04 15:00:00")]
-    groups = group_positions(positions, fills)
-    assert [[p["con_id"] for p in rows] for _, rows in groups] == [[1, 2], [3], [4, 5]]
-    assert groups[-1][0] is None
-    assert group_positions([], fills) == []
+def test_positions_split_by_the_signal_whose_tickets_filled_them():
+    from execution.grouping import attribute
+
+    def fill(con_id, side, quantity, day, ref=None):
+        return dict(con_id=con_id, side=side, quantity=f"{quantity}.0", time=f"2026-11-{day}:00+00:00",
+                    order_ref=ref, exec_id=f"{con_id}{side}{day}")
+
+    fills = [fill(1, "BOT", 1, "11 21:40", "87531086"),  # bought in TWS
+             fill(1, "SLD", 12, "17 03:24", "views:a"), fill(2, "BOT", 17, "17 03:24", "views:a"),
+             fill(1, "SLD", 12, "19 03:38", "views:b"), fill(3, "BOT", 7, "19 03:38", "views:b"),
+             fill(2, "SLD", 33, "19 05:25", "views:a"), fill(3, "BOT", 9, "19 05:25", "views:a"),
+             # b's first lot is sold in TWS, then b's ticket buys again
+             fill(4, "BOT", 5, "20 10:00", "views:b"), fill(4, "SLD", 5, "21 10:00"),
+             fill(4, "BOT", 5, "22 10:00", "views:b")]
+    # contract 3 was sold in TWS with no snapshot saving the fills; contract 5 has no fill saved at all
+    positions = [dict(con_id=1, quantity="-23.0"), dict(con_id=2, quantity="-16.0"), dict(con_id=4, quantity="5.0"),
+                 dict(con_id=5, quantity="3.0")]
+    owner = {"views:a": "a", "views:b": "b"}.get
+    split = attribute(positions, fills[::-1] + fills[:1], owner)  # in any order, a fill saved twice counting once
+    assert split == {1: {None: 1.0, "a": -12.0, "b": -12.0}, 2: {"a": -16.0}, 4: {"b": 5.0}, 5: {None: 3.0}}
+    assert attribute([], [fill(1, "BOT", 2, "11 21:40", "views:a")], owner) == {}  # closed since: nothing held
 
 
 def test_fills_persist_across_refreshes_and_stay_account_scoped(tmp_path):
@@ -307,7 +315,7 @@ def test_session_sends_orders_only_to_a_paper_account(gateway, monkeypatch):
         110.5, 110.515625, 40, None, None) and sent["sent"].endswith("+00:00")
     from dashboard.trades import _sent_table
     cells = str(_sent_table([sent], signal=False).to_plotly_json())
-    assert "110-16" in cells and "Bid at send" in cells and "Signal" not in cells
+    assert "110-16 / 110-16+" in cells and "Bid / ask at send" in cells and "Signal" not in cells
     # an exchange-listed spread goes as one order on its own contract, priced off its own tick
     nob = NS(localSymbol="NOB 02-01 Z6", conId=9)
     session._listings = {"Z6": {"NOB": (nob, dict(contract="NOB 02-01 Z6", front_ratio=2, back_ratio=1,
@@ -587,14 +595,197 @@ def test_ticket_stats_count_a_spread_in_both_its_legs():
     assert "'10'" in text and "cost vs mid" in text and "+$" not in text.split("cost vs mid")[1].split("expected")[0]
 
 
-def test_ticket_legs_net_the_hedge_and_round_to_contracts():
+def _moving_together(tenors, vol=6.0, correlation=0.98):
+    """A covariance of daily yield moves (bp^2): each tenor `vol` bp a day, every pair correlated alike."""
+    return {a: {b: vol ** 2 * (1.0 if a == b else correlation) for b in tenors} for a in tenors}
+
+
+def test_ticket_legs_net_the_hedge_and_come_in_whole_contracts():
     from execution.ticket import contract_legs, yield_legs
     legs = yield_legs("7s10s30s", -1, "10y", 0.1)  # short the fly, belly hedge netted into the belly
     assert legs == pytest.approx({"7y": 1.0, "10y": -1.9, "30y": 1.0})
     assert yield_legs("5s7s", 1) == {"5y": -1.0, "7y": 1.0}
     dv01 = {"TY": dict(contract="TYZ6", dv01=50.0), "UXY": dict(contract="UXYZ6", dv01=80.0)}
-    seven, ten, thirty = contract_legs(legs, 750, dv01)
+    seven, ten, thirty = contract_legs(legs, 750, dv01, _moving_together(["7y", "10y", "30y"]))
     assert (seven["action"], seven["quantity"], seven["residual"]) == ("SELL", 15, 0.0)  # long the yield
     assert (ten["action"], ten["quantity"]) == ("BUY", 18) and ten["exact"] == pytest.approx(17.8125)
     assert ten["residual"] == pytest.approx(-1425 + 18 * 80)
     assert thirty["root"] == "WN" and thirty["quantity"] is None  # no $/bp for it: left unsized
+
+
+def test_whole_contracts_are_solved_for_the_package_not_rounded_leg_by_leg():
+    from execution.ticket import contract_legs
+    dv01 = {"FV": dict(contract="FVZ6", dv01=50.0), "TY": dict(contract="TYZ6", dv01=50.0)}
+    legs = {"5y": -1.0, "7y": 1.02}  # a steepener, 2% heavier in 7s
+    five, seven = contract_legs(legs, 520, dv01, _moving_together(["5y", "7y"]))
+    assert (five["exact"], seven["exact"]) == pytest.approx((10.4, -10.608))
+    # rounding each leg (10 FV, 11 TY) would leave the package short $40/bp of duration; with
+    # 5s and 7s moving together, 11 and 11 track the modelled steepener far better
+    assert (five["signed"], seven["signed"]) == (11, -11)
+    assert five["held"] + seven["held"] == pytest.approx(0.0)
+    # yields moving independently make each leg its own problem: then rounding is the answer
+    five, seven = contract_legs(legs, 520, dv01, _moving_together(["5y", "7y"], correlation=0.0))
+    assert (five["signed"], seven["signed"]) == (10, -11)
+
+
+def test_closest_whole_beats_every_other_whole_point_however_stretched_the_metric():
+    import numpy as np
+    from execution.ticket import closest_whole
+    rng = np.random.default_rng(7)
+    grid = np.array(np.meshgrid(*[np.arange(-10, 11)] * 3, indexing="ij")).reshape(3, -1).T
+    for _ in range(40):
+        loadings = rng.normal(size=(3, 3)) * [1.0, 0.2, 0.03]  # one big factor, two small: rates-like
+        metric = loadings @ loadings.T
+        centre = rng.uniform(-3, 3, size=3)
+        found = closest_whole(centre, metric)
+        miss = grid - centre
+        every = np.einsum("ij,jk,ik->i", miss, metric, miss)
+        assert (found - centre) @ metric @ (found - centre) <= every.min() + 1e-12
+
+
+def _texts(node) -> list:
+    """Every string a Dash component tree renders, in order."""
+    if isinstance(node, str):
+        return [node]
+    if isinstance(node, (list, tuple)):
+        return [text for child in node for text in _texts(child)]
+    return _texts(getattr(node, "children", None) or [])
+
+
+def test_order_log_groups_each_ticket_and_names_the_broker_records(tmp_path, monkeypatch):
+    monkeypatch.setenv("VIEWS_STORE_DIR", str(tmp_path / "empty"))
+    from dashboard import trades
+    labels = {"sig-a": "A-LABEL", "sig-b": "B-LABEL"}
+    rows = [dict(signal_id=s, module=s) for s in labels]
+    empty = " ".join(_texts(trades.orders(rows, lambda row: labels[row["signal_id"]])))
+    assert "No IBKR snapshot yet" in empty and "Nothing sent from here yet." in empty
+
+    monkeypatch.setenv("VIEWS_STORE_DIR", str(tmp_path))
+    journal = TradeJournal()
+    a, b = journal.flag("sig-a", "sig-a", "2026-11-18"), journal.flag("sig-b", "sig-b", "2026-11-18")
+    lead = dict(root="TU", action="BUY", quantity=21, limit=101.921875, role="lead", bid=101.921875,
+                ask=101.92578125, contract="ZTZ6", order_id=127, status="Submitted", message="",
+                sent="2026-11-19T04:58:09.149+00:00")
+    journal.save_orders(a, "sig-a", [lead])
+    journal.save_orders(b, "sig-b", [dict(lead, root="TY", contract="ZNZ6", limit=110.5, bid=110.5, ask=110.515625,
+                                          order_id=128, sent="2026-11-19T05:00:00.000+00:00")])
+    # ticket a's hedge goes out after ticket b, as a's lead fills
+    journal.save_orders(a, "sig-a", [dict(lead, root="FV", action="SELL", quantity=31, limit=104.296875, role="hedge",
+                                          bid=104.296875, ask=104.3046875, contract="ZFZ6", order_id=133,
+                                          status="PendingSubmit", sent="2026-11-19T05:25:27.793+00:00")])
+    sent = trades._tickets(journal.records("orders"), labels)
+    # the ticket with the latest activity first; within it the lead, then the hedge it set off
+    assert [(r["signal"], r["role"], r["_first"]) for r in sent] == [
+        ("A-LABEL", "lead", True), ("A-LABEL", "hedge", False), ("B-LABEL", "lead", True)]
+    log = _texts(trades._sent_table(sent, signal=True))
+    assert log.count("A-LABEL") == 1 and log.count("B-LABEL") == 1  # a ticket's signal once, on its first row
+    assert "2026-11-19 04:58:09" in log and "05:25:27" in log and "101-29+" in log
+
+    journal.save_snapshot(dict(
+        as_of="2026-11-19T06:00:00+00:00", account="DU1", warnings=[], balances=[], positions=[], completed_orders=[],
+        orders=[dict(symbol="ZNZ6", action="SELL", quantity="12.0", status="Submitted", filled="0.0",
+                     remaining="12.0", avg_fill_price=0.0, order_ref=f"views:{b}")],
+        fills=[dict(symbol="ZTZ6", side="BOT", quantity="21.0", price=101.921875, exec_id="e1", con_id=1,
+                    time="2026-11-19 05:25:27+00:00", order_ref=f"views:{a}")]))
+    section = _texts(trades.orders(rows, lambda row: labels[row["signal_id"]]))
+    # IBKR's working order and its fill name the signal that sent them; quantities read whole, prices in 32nds
+    assert section.count("B-LABEL") == 2 and section.count("A-LABEL") == 2
+    assert "12" in section and "12.0" not in section and section.count("101-29+") >= 2
+    assert "IBKR HISTORY" in section and not any(text.startswith("Nothing working") for text in section)
+
+
+def test_positions_are_a_row_per_signal_with_enter_only_where_a_trade_is_called_for(monkeypatch):
+    import datetime as dt
+
+    import polars as pl
+    from dash import html
+
+    from dashboard import trades
+    days = [dt.date(2026, 12, 1), dt.date(2026, 12, 2)]
+    # an oven setup from before fills were a setting: it decided on the close before its entry day
+    state = dict(data=pl.DataFrame({"ts": days, "resid": [0.4, 0.7]}), strategy=NS(setup={}, feature="10y"),
+                 params=dict(entry_signal="residual", entry_threshold=2.5),
+                 signal_frame=pl.DataFrame({"ts": days, "signal": [2.66, 2.94]}))
+    leg = dict(root="TY", action="SELL", quantity=12, contract="TYZ6", dv01=61.3, held=736.0, entry_px=None,
+               last_px=105.71875, pnl=None, signed=-12, exact=-12.24, risk=750.0)
+
+    def trade(signal, held, side=-1):
+        return dict(id=signal, module=signal, name=f"{signal} LABEL", held=held, state=state,
+                    live=dict(exp_return=2.1, level=-25.5, resid=2.94, fair=-28.45, half_life=16.7),
+                    pack=dict(side=side, package="7s10s30s − 0.11×10y", name="7s10s30s"),
+                    rules=[dict(rule="time: half-life", now="day 3", exits_at="day 4", progress=0.8)] if held else [],
+                    legs=[leg], why=None, held_dv01=755.0, fut_pnl=None if held is None else 120.0,
+                    model_pnl=None if held is None else 1875.0, slip=None)
+
+    held = dict(entry_date=dt.date(2026, 12, 2), pnl_bps=2.5, expected_return_bps=1.9, bars_held=3, entry_level=-25.5,
+                target_lvl=None, entry_half_life=16.5)
+    signals = [trade("a", held), trade("b", None, side=1)]
+    monkeypatch.setattr(trades, "sized", lambda *_args: (signals, {"TY": {"asof": "2026-11-30"}}, {}, {}))
+    # IBKR holds a's leg; b's ticket left 5 on; one contract was bought in TWS, one by a signal now gone
+    holdings = {"a": {"TYZ6": -12.0}, "b": {"TYZ6": -5.0}, None: {"FVZ6": 3.0}, "gone": {"USZ6": 2.0}}
+    monkeypatch.setattr(trades, "_holdings", lambda: (holdings, "2026-12-03T03:36:48+00:00"))
+    heading, sheet = trades.content([], 750.0, str)
+    legend, held_row, enter_row, other = sheet.children  # one open trade: no total row
+    assert "sd-trades" in sheet.className and isinstance(held_row, html.Details)
+    assert "IBKR as of 2026-12-03 03:36 UTC" in _texts(heading)[1] and "At IBKR" in _texts(legend)
+    head = _texts(held_row.children[0])
+    assert head[:4] == ["SHORT", "7s10s30s − 0.11×10y", "2026-12-02", "1/1"]
+    assert ["+2.5", "+$120", "$755", "+1.9", "3", "time: half-life · 80%", "a LABEL"] == head[4:]
+    assert held_row.children[0].children[9].style["color"] == trades.WARN  # an exit 75% along is flagged
+    assert held_row.children[0].children[3].style is None  # its leg is on at IBKR, as the trade says
+    button = enter_row.children[0].children[2].children
+    assert button.id == {"type": "trade-enter", "signal": "b"} and _texts(enter_row.children[0])[0] == "LONG"
+    assert "+2.1" in _texts(enter_row.children[0])  # a new entry's expected return, at today's reading
+    assert enter_row.children[0].children[3].style["color"] == trades.WARN  # to enter, yet IBKR holds a leg
+    # opened: an open trade's legs carry their entry and P&L, one to enter's only what it would trade
+    opened = _texts(held_row.children[1])
+    assert "Entry px" in opened and "exits" in opened
+    assert "Entry px" not in _texts(enter_row.children[1]) and "exits" not in _texts(enter_row.children[1])
+    # each leg as modelled beside its whole contracts and what IBKR holds of it for this signal
+    assert {"Model qty", "Model DV01", "At IBKR", "12.24", "+$750", "-12"} <= set(opened)
+    # the residual against its threshold: at entry, the close the setup decided on, a day before its fill
+    readings = opened[opened.index("residual (bp)"):opened.index("fair value (bp)")]
+    assert readings == ["residual (bp)", "+2.66", "+2.94", "entry threshold (bp)", "±2.5", "±2.5"]
+    # what else IBKR holds: one row, opened for each contract and who put it on
+    assert _texts(other.children[0]) == ["—", "Other at IBKR", "gone, outside the dashboard"]
+    assert ["USZ6", "+2", "gone", "FVZ6", "+3", "outside the dashboard"] == _texts(other.children[1])[-6:]
+    signals[1] = trade("b", dict(held, pnl_bps=-1.0), side=1)  # two open: a total row adds them up
+    total = trades.content([], 750.0, str)[1].children[-1]
+    assert total.className == "sd-row-total" and _texts(total)[:3] == ["Total", "+1.5", "+$240"]
+
+
+def test_account_reads_as_one_table_with_its_margin_in_one_fold(tmp_path, monkeypatch):
+    from dash import html
+
+    from dashboard import portfolio
+    monkeypatch.setenv("VIEWS_STORE_DIR", str(tmp_path))
+    assert "No broker snapshot yet" in _texts(portfolio._summary())[0]
+    tags = [("NetLiquidation", "1048080.67"), ("InitMarginReq", "75718.66"), ("MaintMarginReq", "65842.31"),
+            ("FullInitMarginReq", "75718.66"), ("LookAheadMaintMarginReq", "65000")]
+    TradeJournal().save_snapshot(dict(
+        account="DU1", as_of="2026-12-03T03:36:48+00:00", warnings=[], fills=[],
+        balances=[dict(tag=tag, value=value, currency="USD") for tag, value in tags],
+        positions=[dict(con_id=1, symbol="ZFZ6", quantity="-16.0", unrealized_pnl=3100.84, currency="USD"),
+                   dict(con_id=2, symbol="ZNZ6", quantity="-23.0", unrealized_pnl=368.07, currency="USD")]))
+    table, margin = portfolio._summary()  # no margin in the table; one fold under it holds all of it
+    assert {"DU1", "2026-12-03 03:36:48", "1,048,080.67 USD", "+3,468.91 USD"} <= set(_texts(table))
+    assert not {"75,718.66 USD", "65,842.31 USD"} & set(_texts(table))
+    assert isinstance(margin, html.Details) and _texts(margin)[0] == "MARGIN"
+    assert {"now", "full", "look-ahead", "75,718.66 USD", "65,842.31 USD", "65,000.00 USD"} <= set(_texts(margin))
+
+
+def test_enter_clicks_reach_the_ticket_only_through_the_browser_filter():
+    """A redrawn signals table makes Enter buttons that fire with no click behind them. Only the
+    clientside filter listens to them, so the ticket's server callback, and the loading box that
+    shows while it runs, wait for a real click."""
+    import dash
+
+    from dashboard import trades
+    app = dash.Dash(__name__)
+    trades.register_callbacks(app, lambda: [], 750.0, str)
+    fed = [key for key, callback in app.callback_map.items() if "trade-enter" in str(callback["inputs"])]
+    assert fed == ["order-request.data"]
+    [request] = [c for c in app._callback_list if c["output"] == "order-request.data"]
+    assert request["clientside_function"]
+    [ticket] = [c for key, c in app.callback_map.items() if key.startswith("..order-modal.style...order-body")]
+    assert [i["id"] for i in ticket["inputs"]] == ["order-request"]

@@ -267,8 +267,36 @@
 .sd-lead-pick input { margin-right: 4px; }
 .sd-loading-box .sd-note { font-size: 13px; }
 
-/* the paper/live switch: top right of the Portfolio tab, above the account */
-.sd-mode-bar { display: flex; flex-direction: column; align-items: flex-end; margin-bottom: 4px; }
+/* ---- Portfolio tab: one row per signal in a trade or calling for one, opened for its details ---- */
+.sd-trades {
+    /* marker, position, package, entry, at IBKR, P&L bp, P&L $, DV01, exp bp, days, next exit, signal */
+    --sd-columns: 18px 74px 160px 88px 64px 62px 68px 84px 60px 50px 150px 236px;
+}
+.sd-num { text-align: right; }
+.sd-row-total {
+    display: grid;
+    grid-template-columns: var(--sd-columns);
+    min-width: max-content;
+    border-top: 2px solid #333333;
+    border-bottom: 1px solid #D4D4D4;
+    font-weight: bold;
+}
+.sd-row-total > span { padding: 3px 8px; border-right: 1px solid #D4D4D4; white-space: nowrap; }
+/* an opened signal: its readings beside its legs and exits, wrapping when narrow. Contained
+   so its content never widens the sheet past its columns. */
+.sd-trade-body {
+    display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px 22px; padding: 8px 10px 10px 26px;
+    contain: inline-size;
+}
+.sd-trade-stack { display: flex; flex-direction: column; gap: 10px; }
+.sd-trade-block .sd-detail-label { margin-bottom: 3px; }
+/* Enter sits in its row, no taller than the row's text */
+.sd-app .sd-row-head .sd-status-btn { margin: 0; padding: 0 12px !important; font-size: 11px !important; line-height: 17px; }
+.sd-orders-log { margin-top: 12px; }
+
+/* the paper/live switch: the right end of the Portfolio tab's account bar */
+.sd-mode-bar { display: flex; flex-direction: column; align-items: flex-end; }
+.sd-account-bar > .sd-mode-bar { margin-left: auto; }
 .sd-mode { display: flex; align-items: center; gap: 8px; }
 .sd-mode .sd-btn { margin-top: 0; }
 .sd-mode-label { font-weight: 300; font-size: 20px; letter-spacing: 1px; }
@@ -400,8 +428,12 @@
     }
     .sd-sheet { font-size: 11px; }
     .sd-row-head > span,
-    .sd-row-legend > span { padding: 2px 3px; }
+    .sd-row-legend > span,
+    .sd-row-total > span { padding: 2px 3px; }
     .sd-detail-cell { padding: 2px 3px; }
+    /* the Portfolio's signals keep their columns (the sheet scrolls sideways), only tighter */
+    .sd-trades { --sd-columns: 14px 56px 132px 76px 50px 48px 54px 64px 48px 38px 124px 196px; }
+    .sd-trade-body { padding: 6px 4px 8px; gap: 8px 12px; }
     .sd-n { overflow-wrap: anywhere; }
 
     /* every other table and label | value range: cells no wider than their text */

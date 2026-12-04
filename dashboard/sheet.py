@@ -18,6 +18,15 @@ def usd(value) -> str:
     return f"{'-' if value < 0 else '+'}${abs(value):,.0f}"
 
 
+def qty(value) -> str:
+    """A quantity as IBKR reports it (text, '21.0'): a whole number reads without decimals."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value or "")
+    return f"{number:,.0f}" if number.is_integer() else f"{number:,g}"
+
+
 def heading(title: str, note_text: str = "") -> html.Div:
     """A section's title on a rule, with a quiet note beside it."""
     return html.Div([title, *([html.Span(note_text, className="sd-h-note")] if note_text else [])],

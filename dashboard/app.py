@@ -702,7 +702,7 @@ def _overview_content(rows: list[dict]) -> list:
 
 
 def _portfolio_model(rows: list[dict]) -> list:
-    """The signals' side of the Portfolio tab: a summary, then a section per signal."""
+    """The Portfolio tab's POSITIONS: a row per signal, opened for its legs, then whatever else IBKR holds."""
     return trades.content(rows, USD_PER_BP, _display_name)
 
 
@@ -1669,13 +1669,12 @@ def build_app() -> dash.Dash:
                 ),
                 dcc.Tab(
                     label="Portfolio", value="portfolio", style=tab_style, selected_style=selected_tab_style,
-                    # the account, then each signal's trade, then the broker's own positions and orders
+                    # the account, then the positions by signal, then the orders
                     children=html.Div(className="sd-page", children=[
-                        live_switch.layout(),  # paper / live, above the account
-                        portfolio.layout(),
+                        portfolio.layout(controls=[live_switch.layout()]),  # paper / live in the account's bar
                         html.Div(id="model-positions", children=_portfolio_model(rows)),
                         trades.order_layout(),
-                        portfolio.broker_layout(),
+                        html.Div(id="orders-content", children=trades.orders(rows, _display_name)),
                     ]),
                 ),
             ],
@@ -1836,9 +1835,10 @@ def build_app() -> dash.Dash:
     )
 
     @app.callback(Output("model-positions", "children", allow_duplicate=True),
-                  Input("ibkr-refresh", "n_clicks"), prevent_initial_call=True)
-    def _remark_portfolio(_clicks):
-        """Refresh IBKR re-marks the signals' futures at the stream's prices."""
+                  Input("ibkr-updated", "data"), prevent_initial_call=True)
+    def _remark_portfolio(_updated):
+        """Every redraw of the account (Refresh IBKR, a new snapshot) re-marks the positions'
+        futures at the stream's prices and splits IBKR's holdings by signal again."""
         return _portfolio_model(_registry_rows())
 
     market_pull.register_callbacks(app, _market_content)

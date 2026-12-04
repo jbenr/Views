@@ -338,6 +338,14 @@ body .dash-dropdown-value-count {
     padding: 2px 7px !important;
 }
 
+/* ---- narrow windows, every app --------------------------------------------------
+   FOLDER_TAB holds each tab at 110px or more with 20px a side, so under ~985px the
+   research bench's eight tabs ran off the right edge. Here they drop to their labels
+   with 10px a side, which keeps all eight on screen down to ~650px. */
+@media (max-width: 1000px) {
+    .folder-tabs .tab { min-width: 0 !important; padding-left: 10px !important; padding-right: 10px !important; }
+}
+
 /* ---- phones, every app ----------------------------------------------------------
    folder_tabs() keeps the tabs side by side; here they shrink to fit, and the
    header and page gutters come in from the desktop 24px. */

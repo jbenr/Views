@@ -38,15 +38,23 @@ back to opening Gateway for a manual login.
 
 **Orders.** On a paper port (4002 Gateway, 7497 TWS) Connect opens a trading
 session; on any other port it stays read-only. A signal calling for a trade has
-an **enter** button in the Portfolio tab's signal table. It opens an order
+an **Enter** button in the Portfolio tab's POSITIONS table. It opens an order
 ticket: one day limit order per futures leg, each starting at the far touch (the
-ask to buy, the bid to sell), with quantity and limit editable. **Submit to
+ask to buy, the bid to sell), with quantity and limit editable. The quantities
+are solved together, not rounded leg by leg (`execution/ticket.py`): the whole
+contracts whose package's daily P&L strays least from the modelled package's,
+judged by a year of the tenors' daily yield moves. A leg can sit a few
+contracts off its exact size so the package keeps the model's shape. **Submit to
 IBKR** sends the legs together through `Session.submit`, which refuses anything
 but a paper account (IBKR numbers them `D...`) on a paper port and checks every
 leg before sending any. The orders carry the signal's `order_ref`, so they and
-their fills show under that signal in the broker tables, and each submission is
-kept in the journal. Gateway's own "Read-Only API" setting must be off (IBC:
-`ReadOnlyApi=no`, or untick it under Configure > Settings > API > Settings).
+their fills are named by that signal under ORDERS, and each submission is
+kept in the journal. POSITIONS splits what IBKR holds by signal from those
+fills, oldest first (`execution/grouping.py`): any other trade closes the oldest
+holdings it offsets, and whatever IBKR holds that no saved fill explains shows
+as placed outside the dashboard. Gateway's own "Read-Only API" setting must be
+off (IBC: `ReadOnlyApi=no`, or untick it under Configure > Settings > API >
+Settings).
 
 **Gateway needs a desktop.** Its login window only opens in a Windows session a
 user is logged on to. A dashboard started over SSH (the tmux session) runs in
@@ -78,7 +86,8 @@ for the same signal/run are ignored. A flag is not an order preview or approval;
 instrument expiry, legs and DV01 sizing still need an explicit ticket workflow.
 The stable `order_ref` is reserved for future broker submissions. Orders and
 fills are attributed only when their reference matches a local intent; net
-broker positions remain unattributed. Submission stays disabled.
+broker positions are split by signal from those fills (see Orders above).
+Submission stays disabled.
 
 Snapshots and flags live in `store/execution.sqlite3` (or under
 `VIEWS_STORE_DIR`), separate from the research ledger. Treat this local database
