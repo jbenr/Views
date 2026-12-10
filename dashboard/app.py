@@ -662,6 +662,11 @@ def _structure(row: dict) -> str:
     return row.get("family") or "other"
 
 
+def _tenor_order(target: str) -> tuple:
+    """Sort key reading a target's tenors as numbers, leg by leg: 5s7s, 7s10s, 10s30s."""
+    return tuple(int(n) for n in re.findall(r"\d+", target)), target
+
+
 def _overview_content(rows: list[dict]) -> list:
     """Each section's signals as one table."""
     if not rows:
@@ -671,7 +676,7 @@ def _overview_content(rows: list[dict]) -> list:
                 style={"color": DIM, "padding": "24px 0"},
             ),
         ]
-    targets = sorted({row["target"] for row in rows})
+    targets = sorted({row["target"] for row in rows}, key=_tenor_order)
     by_target = {
         target: sorted(
             [row for row in rows if row["target"] == target], key=_display_name
