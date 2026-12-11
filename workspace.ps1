@@ -130,7 +130,7 @@ if (-not (Get-Process Spotify -ErrorAction SilentlyContinue | Where-Object MainW
 $spot = Wait-Window { Get-Process Spotify -ErrorAction SilentlyContinue | Where-Object MainWindowTitle } 60
 
 # Chrome: open a new window and pick it out from any Chrome windows that already existed
-function Get-ChromeWindows { [Win]::WindowsOf([int[]]@(Get-Process chrome -ErrorAction SilentlyContinue).Id) }
+function Get-ChromeWindows { [Win]::WindowsOf([int[]]@(Get-Process chrome -ErrorAction SilentlyContinue | ForEach-Object Id)) }
 $chromeBefore = @(Get-ChromeWindows)
 Start-Process $Chrome -ArgumentList '--new-window'
 $deadline = (Get-Date).AddSeconds(30)
