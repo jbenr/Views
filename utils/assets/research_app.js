@@ -192,3 +192,40 @@
     rows.forEach((row) => tbody.appendChild(row));
   });
 }());
+
+/* Every research tab's left inputs panel (.research-controls) gets a hide/show button at
+   its top. One switch for all of them, html.controls-hidden, remembered in localStorage;
+   until it is first used, a touch screen or a window under 900px starts with it hidden.
+   The panel's grid is marked .controls-grid so the CSS can collapse it. The panels are
+   drawn by Dash as tabs open, so the buttons are added as they appear; the label and the
+   layout come from research_app.css. The page loads this file twice, so it sets up once. */
+(function () {
+  if (window.controlsToggleReady) return;
+  window.controlsToggleReady = true;
+  const root = document.documentElement;
+  const saved = localStorage.getItem("research-controls-hidden");
+  const hideFirst = saved === null ? window.matchMedia("(max-width: 900px), (pointer: coarse)").matches : saved === "1";
+  root.classList.toggle("controls-hidden", hideFirst);
+
+  function addToggles() {
+    document.querySelectorAll(".research-controls:not([data-controls-toggle])").forEach((panel) => {
+      panel.dataset.controlsToggle = "1";
+      panel.parentElement.classList.add("controls-grid");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "controls-toggle";
+      button.setAttribute("aria-expanded", String(!root.classList.contains("controls-hidden")));
+      panel.prepend(button);
+    });
+  }
+
+  document.addEventListener("click", (event) => {
+    if (!event.target.closest(".controls-toggle")) return;
+    const hidden = root.classList.toggle("controls-hidden");
+    localStorage.setItem("research-controls-hidden", hidden ? "1" : "0");
+    document.querySelectorAll(".controls-toggle").forEach((b) => b.setAttribute("aria-expanded", String(!hidden)));
+  });
+
+  new MutationObserver(addToggles).observe(document.body, { childList: true, subtree: true });
+  addToggles();
+}());

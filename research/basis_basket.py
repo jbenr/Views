@@ -112,11 +112,12 @@ def curve_tenors(curve: str) -> tuple[int, int]:
     return int(short), int(long)
 
 
-def load_basket(root: str) -> pl.DataFrame:
-    """The contract's deliverables on the latest day the whole basket is priced."""
+def load_basket(root: str, deferred: bool = False) -> pl.DataFrame:
+    """The contract's deliverables on the latest day the whole basket is priced: the front
+    contract under utils.basis's roll rule, or with `deferred` the next one (generic 2)."""
     start = (dt.date.today() - dt.timedelta(days=21)).isoformat()
     pricer = global_basket_basis if root in GLOBAL_ROOTS else basket_basis
-    priced = pricer([root], start=start).drop_nulls(["implied_repo", "net_basis"])
+    priced = pricer([root], start=start, deferred=deferred).drop_nulls(["implied_repo", "net_basis"])
     counts = priced.group_by("ts").len().sort("ts")
     asof = counts.filter(pl.col("len") == counts["len"].max())["ts"][-1]  # today's bond closes can be partial
     return priced.filter(pl.col("ts") == asof).sort("maturity")
@@ -379,9 +380,9 @@ def delivery_options(basket: pl.DataFrame, curve: str, moves: dict, odds: dict, 
         given_up=given_up)
 
 
-def study(root: str, curve: str | None = None, lookback: int = 252) -> dict:
+def study(root: str, curve: str | None = None, lookback: int = 252, deferred: bool = False) -> dict:
     curve = curve or CURVES[root]
-    basket = with_when_issued(root, load_basket(root))
+    basket = with_when_issued(root, load_basket(root, deferred))
     first = basket.row(0, named=True)
     days = max(int(np.busday_count(first["ts"], first["delivery"])), 1)
     moves = curve_moves(curve, lookback, first["ts"], days, root=root)

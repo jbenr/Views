@@ -44,13 +44,14 @@ html[data-theme="dark"] .themed :is(.tab, .viz-table th) {
     background: var(--theme-raised) !important;
     color: var(--theme-text) !important;
 }
-html[data-theme="dark"] .themed :is(.theme-toggle, .ref-btn) {
+html[data-theme="dark"] .themed :is(.theme-toggle, .ref-btn, .controls-toggle) {
     background: var(--theme-surface) !important;
     color: var(--theme-text) !important;
 }
 html[data-theme="dark"] .themed :is(button, .tab, .viz-table, .viz-table th, .viz-table td) {
     border-color: var(--theme-border) !important;
 }
+html[data-theme="dark"] .themed .folder-tabs { --folder-rule: var(--theme-border); }
 html[data-theme="dark"] .themed .tab.tab--selected {
     color: var(--theme-accent) !important;
     background: var(--theme-accent-bg) !important;

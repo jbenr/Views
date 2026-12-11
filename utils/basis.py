@@ -303,6 +303,7 @@ def basket_basis(
     start: str = "2010-01-01",
     min_days: int = 15,
     cash_close: str = "3pm",
+    deferred: bool = False,
 ) -> pl.DataFrame:
     """Every deliverable of the chosen contract, each day, priced against the future.
 
@@ -316,7 +317,8 @@ def basket_basis(
     `min_days` is the roll rule — once the front contract is within this many
     calendar days of its assumed delivery date the deferred contract takes
     over. It keeps the series continuous and keeps implied repo, which
-    divides by days-to-delivery, away from its singularity.
+    divides by days-to-delivery, away from its singularity. `deferred` prices
+    the deferred contract (generic rank 2) every day instead.
     """
     roots = list(roots or DELIVERABLE_ROOTS)
 
@@ -347,6 +349,7 @@ def basket_basis(
         (pl.col("delivery") - pl.col("ts")).dt.total_days().alias("n_days")
     ).filter(pl.col("n_days") >= min_days)
     chosen = (
+        candidates.filter(pl.col("rank") == 2) if deferred else
         candidates.sort(["ts", "root", "rank"])
         .group_by(["ts", "root"], maintain_order=True)
         .first()
@@ -519,7 +522,8 @@ def load_overnight(crncy: str, start: str) -> pl.DataFrame:
     return wide.select("ts", pl.coalesce([t for t in tickers if t in wide.columns]).alias("financing")).sort("ts")
 
 
-def global_basket_basis(roots: list[str] | None = None, start: str = "2015-01-01", min_days: int = 15) -> pl.DataFrame:
+def global_basket_basis(roots: list[str] | None = None, start: str = "2015-01-01", min_days: int = 15,
+                        deferred: bool = False) -> pl.DataFrame:
     """`basket_basis` for the contracts in GLOBAL_ROOTS: every deliverable, each day.
 
     Same columns, with the bond's ISIN in `cusip`, plus `settle`, `crncy`, `freq`
@@ -560,13 +564,13 @@ def global_basket_basis(roots: list[str] | None = None, start: str = "2015-01-01
         params=[cusips, start, *PRICE_BOUNDS],
     )).with_columns(pl.col("ts").cast(pl.Date))
 
-    # the front contract until it is inside min_days of delivery, then the deferred one
+    # the front contract until it is inside min_days of delivery, then the deferred one;
+    # `deferred` takes the deferred contract (generic rank 2) every day
     dated = futures.join(contracts.select("contract", "first_delivery", "delivery").unique(), on="contract")
-    chosen = (
-        dated.with_columns((pl.col("delivery") - pl.col("ts")).dt.total_days().alias("days_left"))
-        .filter(pl.col("days_left") >= min_days)
-        .sort(["ts", "root", "rank"]).group_by(["ts", "root"], maintain_order=True).first()
-    )
+    candidates = (dated.with_columns((pl.col("delivery") - pl.col("ts")).dt.total_days().alias("days_left"))
+                  .filter(pl.col("days_left") >= min_days))
+    chosen = (candidates.filter(pl.col("rank") == 2) if deferred else
+              candidates.sort(["ts", "root", "rank"]).group_by(["ts", "root"], maintain_order=True).first())
     quotes = (
         chosen.join(contracts.select("contract", "cusip", "cf"), on="contract")
         .join(prices, on=["ts", "cusip"]).join(terms, on="cusip")

@@ -698,7 +698,7 @@ def controls() -> html.Div:
                                    DEFAULT_TARGET, DEFAULT_FEATURES, extra_feature=_valid_derived)
     derived = [f for f in preferences['features'] if is_derived(f)]
     preferences['features'] = [f for f in preferences['features'] if not is_derived(f)]
-    return html.Div(children=[
+    return html.Div(className="research-controls", children=[
         field("target", dcc.Dropdown(
             id="target", value=preferences['target'], clearable=False,
             options=TARGET_OPTIONS
@@ -2420,6 +2420,11 @@ def basis_tab() -> html.Div:
         folder_tabs("basis-tabs", "TY", style=SUB_FOLDER_TABS, children=[
             dcc.Tab(label=root.strip(), value=root, style=SUB_TAB_STYLE, selected_style=SUB_TAB_SELECTED)
             for root in BASIS_ROOTS]),
+        # which of the root's contracts: the front (utils.basis's roll rule) or the next one
+        dcc.RadioItems(id="basis-month", value="front", inline=True,
+                       options=[{"label": " front", "value": "front"}, {"label": " back", "value": "back"}],
+                       style={"paddingTop": 10}, labelStyle={"marginRight": 16, "fontSize": 12, "color": TEXT},
+                       inputStyle={"marginRight": 4}),
         html.Div(style={"display": "grid", "gridTemplateColumns": "300px minmax(0, 1fr)", "gap": 26,
                         "alignItems": "start", "paddingTop": 14}, children=[
             controls, loader(html.Div(id="basis-out"))]),
@@ -3232,14 +3237,16 @@ def register_callbacks(app) -> None:
 
     @app.callback(Output("basis-out", "children"), Output("basis-shown", "data"),
                   Input("basis-run", "n_clicks"), Input("bench-tabs", "value"), Input("basis-tabs", "value"),
+                  Input("basis-month", "value"),
                   State("basis-curve", "value"), State("basis-lookback", "value"), State("basis-shown", "data"))
-    def _basis(_clicks, tab, root, curve, lookback, shown):
-        # Runs on Update, when the Basis tab is first opened, and when the contract sub-tab changes.
-        key = f"{root}|{curve}|{lookback}"
+    def _basis(_clicks, tab, root, month, curve, lookback, shown):
+        # Runs on Update, when the Basis tab is first opened, and when the contract sub-tab or month changes.
+        key = f"{root}|{month}|{curve}|{lookback}"
         if tab != "basis" or (ctx.triggered_id != "basis-run" and shown == key):
             return no_update, no_update
         try:
-            result = basis_study(root, curve=None if curve in (None, "auto") else curve, lookback=int(lookback or 252))
+            result = basis_study(root, curve=None if curve in (None, "auto") else curve, lookback=int(lookback or 252),
+                                 deferred=month == "back")
             return basis_view(result), key
         except Exception as exc:
             return note(f"{root} basket failed: {type(exc).__name__}: {exc}", "bad"), no_update

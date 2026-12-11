@@ -309,6 +309,28 @@ body .dash-dropdown-value-count {
     color: #333;
 }
 
+/* The hide/show button research_app.js puts at the top of each inputs panel, and marks the
+   panel's grid .controls-grid. Hidden, the panel keeps only the button and the results take
+   the panel's column. */
+.controls-toggle {
+    display: block;
+    margin-bottom: 12px;
+    padding: 6px 14px;
+    font-size: 12px;
+    color: #333;
+    background: #FFFFFF;
+    border: 1px solid #DCDCDC;
+    border-radius: 3px;
+    cursor: pointer;
+}
+.controls-toggle::before { content: "\2039  Hide inputs"; }
+html.controls-hidden .controls-toggle::before { content: "\203A  Show inputs"; }
+html.controls-hidden .research-controls > :not(.controls-toggle) { display: none !important; }
+html.controls-hidden .controls-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
+    row-gap: 4px !important;
+}
+
 /* A strip across the top of a tab: what is loaded and what the tab does. */
 .research-banner {
     display: flex;
@@ -338,6 +360,20 @@ body .dash-dropdown-value-count {
     padding: 2px 7px !important;
 }
 
+/* ---- folder tabs scroll sideways, every app ----------------------------------------
+   Tabs that don't fit scroll instead of being clipped by Dash's .tab-parent. Overflow
+   clips the tabs' -1px overlap onto a border, so the line under them is an inset shadow
+   the tabs sit on (the open tab's white bottom still hides it). */
+.folder-tabs {
+    --folder-rule: #DCDCDC;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: thin;
+    border-bottom: none !important;
+    box-shadow: inset 0 -1px 0 var(--folder-rule);
+}
+.folder-tabs .tab { margin-bottom: 0 !important; }
+
 /* ---- narrow windows, every app --------------------------------------------------
    FOLDER_TAB holds each tab at 110px or more with 20px a side, so under ~985px the
    research bench's eight tabs ran off the right edge. Here they drop to their labels
@@ -349,6 +385,11 @@ body .dash-dropdown-value-count {
 /* ---- phones, every app ----------------------------------------------------------
    folder_tabs() keeps the tabs side by side; here they shrink to fit, and the
    header and page gutters come in from the desktop 24px. */
+/* under 900px the inputs panel sits above the results rather than beside them */
+@media (max-width: 900px) {
+    .controls-grid { grid-template-columns: minmax(0, 1fr) !important; }
+}
+
 @media (max-width: 700px) {
     .research-app-header { padding: 8px 10px !important; gap: 10px !important; flex-wrap: wrap; }
     .folder-tabs { padding-left: 8px !important; padding-right: 8px !important; }
