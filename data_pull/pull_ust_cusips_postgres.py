@@ -1,13 +1,25 @@
 #!/usr/bin/env python3
 # pull_ust_cusips_postgres.py
 #
-# Full + incremental loader for Treasury Securities Auctions Data (Fiscal Data API)
-# -> loads into Postgres (schema-qualified table), supports full refresh + incremental updates.
+# Full + incremental loader for Treasury auctions from TreasuryDirect (TA_WS securities
+# search) -> sec.auctioned_securities, the table every UST reader here uses.
+#
+# The table's columns are Fiscal Data's (its auctions_query was the source until it
+# stopped updating in Oct 2026). TreasuryDirect has the same auctions under its own
+# field names; COLUMNS maps one to the other, each pair checked equal on every auction
+# both sources held. Columns TreasuryDirect has no field for (tint_cusip_1/2,
+# first_int_payment_date, the bidder breakdowns), or writes differently (auction_format,
+# cpi_base_reference_period) or for which its field means something else (price_per100),
+# keep what Fiscal Data stored and stay empty on new auctions. An upsert never blanks a
+# stored value.
+#
+#   python pull_ust_cusips_postgres.py         # issued in the last WINDOW_BACK_DAYS, or announced
+#   python pull_ust_cusips_postgres.py full    # every auction since HISTORY_START_YEAR
 
 import os
 import sys
-from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from datetime import date, timedelta
+from typing import List
 
 import requests
 import pandas as pd
@@ -24,14 +36,83 @@ except ImportError:
 # Config
 # ────────────────────────────────────────────────────────────────────────────────
 
-FISCAL_URL = (
-    "https://api.fiscaldata.treasury.gov/"
-    "services/api/fiscal_service/v1/accounting/od/auctions_query"
-)
+TD_URL = "https://www.treasurydirect.gov/TA_WS/securities/search"
 DB_DSN = os.getenv("DB_DSN", "postgresql://benjils:snickers@raptor:5432/markets")
 TABLE = os.getenv("AUCTIONS_TABLE", "sec.auctioned_securities")  # schema.table
-PAGE_SIZE = 10_000  # Fiscal Data API max page size is typically 10k
-INCREMENTAL_LOOKBACK_DAYS = 7
+HISTORY_START_YEAR = 1979
+# The search filters on issue date. An auction's result lands before it issues, and
+# announced auctions are listed with their coming issue date, so a window from a few
+# weeks back to a few months ahead holds every row still changing.
+WINDOW_BACK_DAYS = 45
+WINDOW_AHEAD_DAYS = 120
+
+# table column -> TreasuryDirect field
+TIMESTAMP_COLUMNS = {
+    "record_date": "issueDate",  # Fiscal Data's record_date is the issue date on every row
+    "auction_date": "competitiveAuctionCloseDate",
+    "issue_date": "issueDate",
+    "maturity_date": "maturityDate",
+    "dated_date": "datedDate",
+}
+FLOAT_COLUMNS = {
+    "int_rate": "interestRate",
+    "high_yield": "highYield",
+    "low_yield": "lowYield",
+    "avg_med_yield": "medianYield",
+    "bid_to_cover_ratio": "bidToCoverRatio",
+    "total_accepted": "grandTotalParAwarded",
+    "total_tendered": "grandTotalParRecognized",
+}
+DATE_TEXT_COLUMNS = {  # text columns holding YYYY-MM-DD
+    "announcemt_date": "announcementDate",
+    "original_issue_date": "originalIssueDate",
+    "original_dated_date": "originalDatedDate",
+    "mat_date": "maturingDate",
+    "frn_index_determination_date": "indexDeterminationDate",
+}
+TEXT_COLUMNS = {
+    "security_type": "securityType",
+    "security_term": "securityTerm",
+    "original_security_term": "originalSecurityTerm",
+    "reopening": "reopening",
+    "floating_rate": "floatingRate",
+    "inflation_index_security": "inflationProtected",
+    "cash_management_bill_cmb": "cashManagementBill",
+    "callable": "callable",
+    "series": "series",
+    "corpus_cusip": "corpusCusip",
+    "strippable": "strippable",
+    "min_strip_amt": "minimumAmountRequiredForStrips",
+    "int_payment_frequency": "frequencyOfInterestPayments",
+    "first_int_period": "firstInterestPaymentLength",
+    "std_int_payment_per1000": "standardInterestPayment",
+    "back_dated": "datedDateDifferentFromIssueDate",
+    "offering_amt": "offeringAmount",
+    "currently_outstanding": "currentlyOutstanding",
+    "soma_holdings": "somaHoldings",
+    "high_price": "highPrice",
+    "high_discnt_rate": "highRate",
+    "low_discnt_rate": "lowRate",
+    "avg_med_discnt_rate": "medianRate",
+    "high_investment_rate": "investmentRate",
+    "high_discnt_margin": "highDiscountMargin",
+    "low_discnt_margin": "lowDiscountMargin",
+    "avg_med_discnt_margin": "medianDiscountMargin",
+    "spread": "spread",
+    "frn_index_determination_rate": "indexDeterminationRate",
+    "index_ratio_on_issue_date": "indexRatioOnIssueDate",
+    "ref_cpi_on_issue_date": "referenceCpiOnIssueDate",
+    "ref_cpi_on_dated_date": "referenceCpiOnOriginalDatedDate",
+    "tiin_conversion_factor_per1000": "tiinConversionFactor",
+    "closing_time_comp": "competitiveAuctionCloseTime",
+    "closing_time_noncomp": "noncompetitiveAuctionCloseTime",
+    "announcemtd_cusip": "announcedAsCusip",
+    "pdf_filenm_announcemt": "treasuryOfferingAnnouncementPressReleaseFileName",
+    "pdf_filenm_comp_results": "treasuryAuctionResultsPressReleaseFileName",
+    "pdf_filenm_noncomp_results": "treasuryNoncompetitiveAuctionResultsPressReleaseFileName",
+    "xml_filenm_announcemt": "treasuryOfferingAnnouncementXmlFileName",
+    "xml_filenm_comp_results": "treasuryAuctionResultsXmlFileName",
+}
 
 # Split schema + table safely, and build a properly-quoted qualified name.
 if "." not in TABLE:
@@ -115,7 +196,8 @@ def _insert_dataframe(conn, df: pd.DataFrame) -> int:
     """
     Insert rows from df into the target table.
     - Only inserts columns that exist in DB (ignores extras).
-    - Uses ON CONFLICT (cusip, auction_date) DO UPDATE when possible.
+    - Uses ON CONFLICT (cusip, auction_date) DO UPDATE when possible; a value the
+      source leaves empty keeps what is stored.
     Returns rows inserted (best-effort; rowcount can be driver-dependent).
     """
     if df.empty:
@@ -134,7 +216,7 @@ def _insert_dataframe(conn, df: pd.DataFrame) -> int:
     if {"cusip", "auction_date"}.issubset(cols):
         update_cols = [c for c in cols if c not in {"cusip", "auction_date"}]
         assignments = ", ".join(
-            f'"{c}" = EXCLUDED."{c}"' for c in update_cols
+            f'"{c}" = COALESCE(EXCLUDED."{c}", {qname()}."{c}")' for c in update_cols
         )
         conflict = f' ON CONFLICT ("cusip","auction_date") DO UPDATE SET {assignments}'
 
@@ -149,162 +231,77 @@ def _insert_dataframe(conn, df: pd.DataFrame) -> int:
     return inserted
 
 
-def _get_max_record_date(conn) -> Optional[datetime]:
-    """Max publication date in table; None if table empty or missing column."""
-    with conn.cursor() as cur:
-        cur.execute(f'SELECT max("record_date") FROM {qname()};')
-        row = cur.fetchone()
-    return row[0] if row and row[0] is not None else None
-
-
 # ────────────────────────────────────────────────────────────────────────────────
 # API helpers
 # ────────────────────────────────────────────────────────────────────────────────
 
-def _normalize(df: pd.DataFrame) -> pd.DataFrame:
-    """Parse known date/numeric fields; keep original column names."""
-    df = df.copy()
-
-    for col in (
-        "record_date",
-        "auction_date",
-        "issue_date",
-        "maturity_date",
-        "announcement_date",
-        "dated_date",
-        "call_date",
-        "first_int_payment_date",
-    ):
-        if col in df.columns:
-            df[col] = pd.to_datetime(df[col], format="ISO8601", errors="coerce")
-
-    for col in (
-        "total_accepted",
-        "total_tendered",
-        "bid_to_cover_ratio",
-        "int_rate",
-        "avg_med_yield",
-        "high_yield",
-        "low_yield",
-    ):
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-
-    return df
+def fetch_issued(start: date, end: date) -> pd.DataFrame:
+    """TreasuryDirect's rows for securities issuing from start to end, announced ones included."""
+    resp = requests.get(
+        TD_URL,
+        params={"format": "json", "startDate": start.isoformat(), "endDate": end.isoformat()},
+        timeout=300,
+    )
+    resp.raise_for_status()
+    return pd.DataFrame(resp.json())
 
 
-def fetch_all_auctions(extra_params: Optional[Dict[str, Any]] = None) -> pd.DataFrame:
-    """Pull all pages from Fiscal Data auctions_query endpoint (optionally filtered)."""
-    rows: List[Dict[str, Any]] = []
-    page = 1
-
-    while True:
-        params: Dict[str, Any] = {"page[size]": PAGE_SIZE, "page[number]": page}
-        if extra_params:
-            params.update(extra_params)
-
-        resp = requests.get(FISCAL_URL, params=params, timeout=60)
-        resp.raise_for_status()
-        payload = resp.json()
-
-        data = payload.get("data", [])
-        if not data:
-            break
-        rows.extend(data)
-
-        if not payload.get("links", {}).get("next"):
-            break
-        page += 1
-
-    return _normalize(pd.DataFrame(rows)) if rows else pd.DataFrame()
-
-
-def _dedupe(df: pd.DataFrame) -> pd.DataFrame:
-    """Prefer the latest published row per (cusip, auction_date) or cusip."""
-    if df.empty:
-        return df
-    if {"cusip", "auction_date"}.issubset(df.columns):
-        sort_cols = ["cusip", "auction_date"]
-        if "record_date" in df.columns:
-            sort_cols.append("record_date")
-        return df.sort_values(sort_cols).drop_duplicates(["cusip", "auction_date"], keep="last")
-    if "cusip" in df.columns:
-        return df.sort_values("cusip").drop_duplicates(["cusip"], keep="last")
-    return df
+def to_table(raw: pd.DataFrame) -> pd.DataFrame:
+    """TreasuryDirect rows as table rows: one per (cusip, auction_date), the latest
+    updated kept; empty strings become nulls."""
+    if raw.empty:
+        return pd.DataFrame()
+    raw = (raw.replace("", None)
+           .sort_values("updatedTimestamp")
+           .drop_duplicates(["cusip", "competitiveAuctionCloseDate"], keep="last"))
+    out = pd.DataFrame({"cusip": raw["cusip"].to_numpy()})
+    for col, field in TIMESTAMP_COLUMNS.items():
+        out[col] = pd.to_datetime(raw[field], errors="coerce").to_numpy()
+    for col, field in FLOAT_COLUMNS.items():
+        out[col] = pd.to_numeric(raw[field], errors="coerce").to_numpy()
+    for col, field in DATE_TEXT_COLUMNS.items():
+        out[col] = raw[field].str.slice(0, 10).to_numpy()
+    for col, field in TEXT_COLUMNS.items():
+        out[col] = raw[field].to_numpy()
+    return out.dropna(subset=["cusip", "auction_date"]).reset_index(drop=True)
 
 
 # ────────────────────────────────────────────────────────────────────────────────
 # Modes
 # ────────────────────────────────────────────────────────────────────────────────
 
-def full_refresh() -> None:
-    """Fetch full history and rebuild table contents."""
-    print("📡 Fetching full auctions history from Fiscal Data API…")
-    df = fetch_all_auctions()
+def _upsert(df: pd.DataFrame, what: str) -> None:
     if df.empty:
-        print("No data returned from API for full refresh.", file=sys.stderr)
+        print(f"No auctions returned for {what}.", file=sys.stderr)
         sys.exit(1)
-
-    before = len(df)
-    df = _dedupe(df)
-    after = len(df)
-
     with get_conn() as conn:
         _ensure_schema_and_indexes(conn, df)
-        with conn.cursor() as cur:
-            cur.execute(f"TRUNCATE TABLE {qname()};")
-        conn.commit()
-        inserted = _insert_dataframe(conn, df)
-
+        upserted = _insert_dataframe(conn, df)
     print(
-        "✅ Full refresh complete.\n"
-        f"   API rows: {before}\n"
-        f"   After dedupe: {after}\n"
-        f"   Inserted into {SCHEMA}.{TABLE_NAME}: {inserted}"
+        f"✅ {what}: {len(df)} auctions, "
+        f"{df['auction_date'].min():%Y-%m-%d} to {df['auction_date'].max():%Y-%m-%d}\n"
+        f"   Rows upserted into {SCHEMA}.{TABLE_NAME}: {upserted}"
     )
+
+
+def full_refresh() -> None:
+    """Every auction since HISTORY_START_YEAR, a year of issue dates per request."""
+    today = date.today()
+    print(f"📡 Fetching auctions issued {HISTORY_START_YEAR} to {today.year + 1} from TreasuryDirect …")
+    raw = pd.concat(
+        [fetch_issued(date(year, 1, 1), date(year, 12, 31)) for year in range(HISTORY_START_YEAR, today.year + 2)],
+        ignore_index=True,
+    )
+    _upsert(to_table(raw), "Full refresh")
 
 
 def incremental_update() -> None:
-    """
-    Incremental:
-    - get max(record_date) from DB
-    - refetch an inclusive publication-date overlap
-    - upsert new or revised auction rows
-    """
-    with get_conn() as conn:
-        try:
-            max_dt = _get_max_record_date(conn)
-        except Exception:
-            # First run / table not created yet → bootstrap with full refresh.
-            max_dt = None
-
-        if max_dt is None:
-            print("No existing data found (or table missing). Running full refresh instead.")
-            full_refresh()
-            return
-
-        latest = max_dt.date()
-        cutoff = (latest - timedelta(days=INCREMENTAL_LOOKBACK_DAYS)).isoformat()
-        print(f"📡 Fetching auctions with record_date >= {cutoff} …")
-        df = fetch_all_auctions(extra_params={"filter": f"record_date:gte:{cutoff}"})
-
-        if df.empty:
-            print(f"✅ No auctions returned by API. Up to date as of record_date {latest}.")
-            return
-
-        api_rows = len(df)
-        df = _dedupe(df)
-        deduped_rows = len(df)
-
-        _ensure_schema_and_indexes(conn, df)
-        inserted = _insert_dataframe(conn, df)
-
-    print(
-        "✅ Incremental update complete.\n"
-        f"   API rows returned: {api_rows}\n"
-        f"   After dedupe: {deduped_rows}\n"
-        f"   Rows upserted into {SCHEMA}.{TABLE_NAME}: {inserted}"
-    )
+    """Auctions issued in the last WINDOW_BACK_DAYS or announced to issue in the next
+    WINDOW_AHEAD_DAYS: new auctions, results and revisions."""
+    today = date.today()
+    start, end = today - timedelta(days=WINDOW_BACK_DAYS), today + timedelta(days=WINDOW_AHEAD_DAYS)
+    print(f"📡 Fetching auctions issued {start} to {end} from TreasuryDirect …")
+    _upsert(to_table(fetch_issued(start, end)), "Incremental update")
 
 
 # ────────────────────────────────────────────────────────────────────────────────

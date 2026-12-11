@@ -229,3 +229,17 @@
   new MutationObserver(addToggles).observe(document.body, { childList: true, subtree: true });
   addToggles();
 }());
+
+/* Phones, Macs and some Windows setups draw scrollbars over the content instead of beside it,
+   so a scrolling table's bar would cover its last row or column. Mark the page when they do;
+   research_app.css then pads the tables' scroll boxes so the bar sits just outside the table.
+   Every app loads this file. */
+(function () {
+  if (window.overlayScrollbarsChecked) return;
+  window.overlayScrollbarsChecked = true;
+  const probe = document.createElement("div");
+  probe.style.cssText = "position:absolute;top:-200px;width:100px;height:100px;overflow:scroll;";
+  document.documentElement.appendChild(probe);
+  document.documentElement.classList.toggle("overlay-scrollbars", probe.offsetWidth - probe.clientWidth === 0);
+  probe.remove();
+}());

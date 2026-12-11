@@ -403,8 +403,16 @@ def study(root: str, curve: str | None = None, lookback: int = 252, deferred: bo
     mass = np.zeros((len(SIGMAS), len(SIGMAS)))
     np.add.at(mass, (nearest[:, None], nearest[None, :]), weights)
 
+    # the day a short delivering each bond would pick: the first delivery day when holding it to
+    # delivery costs carry, else the last; Treasuries only (the timing options are valued for them)
+    early = options.get("early")
+    delivers = (pl.lit(None, pl.String) if early is None else
+                pl.when(pl.col("gross_basis").is_null()).then(pl.lit(None, pl.String))
+                .when(pl.col("gross_basis") < pl.col("net_basis")).then(pl.lit(f"early {early:%m/%d}"))
+                .otherwise(pl.lit(f"late {first['delivery']:%m/%d}")))
+
     scale = FACE.get(root, 100_000) / 100.0  # price points per 100 face -> dollars per contract
-    bonds = basket.with_columns(
+    bonds = basket.with_columns(delivers.alias("delivers"),
         pl.Series("p_ctd", prob), pl.Series("switch_32", options["switch"] * unit),
         pl.Series("timing_32", options["timing"] * unit), pl.Series("wild_32", options["wild"] * unit),
         (pl.col("gross_basis") * unit).alias("gross_32"), (pl.col("net_basis") * unit).alias("net_32"),

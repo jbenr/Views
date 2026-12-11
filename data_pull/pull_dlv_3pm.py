@@ -6,7 +6,8 @@ so a basis built from the two carries the 3pm-to-5pm market move as noise.
 Bloomberg's BBT3 pricing source is a 3pm bond close with daily history from
 2008-07-15. This pulls it for every bond in a contract's deliverable basket,
 over the whole time that contract was the one the basis is measured on (found
-from the 5pm closes). utils.basis reads the result when cash_close="3pm".
+from the 5pm closes) or the deferred one (generic 2), which the research bench
+prices as the back month. utils.basis reads the result when cash_close="3pm".
 
 Incremental: a bond already stored is only pulled from its last stored date.
     python pull_dlv_3pm.py          # extend what is stored
@@ -28,7 +29,7 @@ from tqdm import tqdm
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from data_pull.berg import Bbg
-from utils.basis import DELIVERABLE_ROOTS, load_baskets, net_basis
+from utils.basis import DELIVERABLE_ROOTS, load_baskets, load_futures, net_basis
 from utils.helpers import DB_DSN, query_db
 
 SOURCE = "BBT3"
@@ -53,6 +54,13 @@ def ensure_table(conn) -> None:
             """
         )
     conn.commit()
+
+
+def deferred_days(futures: pl.DataFrame) -> pl.DataFrame:
+    """The days each contract was the deferred one (generic 2): ts, contract. `futures`
+    is utils.basis.load_futures; the back month's bonds need 3pm closes over these days
+    before their contract becomes the measured one."""
+    return futures.filter(pl.col("rank") == 2).select("ts", "contract")
 
 
 def basket_windows(nb: pl.DataFrame, baskets: pl.DataFrame) -> pl.DataFrame:
@@ -148,9 +156,12 @@ def main() -> dict:
     with psycopg.connect(DB_DSN) as conn:
         ensure_table(conn)
 
-        # when each contract was the measured one (from the 5pm closes), and the bonds in it
+        # when each contract was the measured one (from the 5pm closes) or the deferred one,
+        # and the bonds in it
         nb = net_basis(DELIVERABLE_ROOTS, start=HISTORY_START, cash_close="5pm")
-        windows = basket_windows(nb, load_baskets(DELIVERABLE_ROOTS))
+        days = pl.concat([nb.select("ts", "contract"),
+                          deferred_days(load_futures(DELIVERABLE_ROOTS, HISTORY_START))])
+        windows = basket_windows(days, load_baskets(DELIVERABLE_ROOTS))
 
         # what is missing from storage
         todo = pulls_needed(windows, stored_ranges().clear() if args.full else stored_ranges(), today)

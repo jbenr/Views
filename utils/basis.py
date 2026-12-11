@@ -87,11 +87,11 @@ CASH_TABLES = {"5pm": "md.ust_eod", "3pm": "md.ust_eod_3pm"}
 # ── loaders ──────────────────────────────────────────────────────────────────
 
 def load_futures(roots: list[str], start: str) -> pl.DataFrame:
-    """Front and deferred generic futures prices: ts, root, rank, contract, fut_px."""
+    """Front and deferred generic futures prices: ts, root, rank, contract, fut_px, volume."""
     generics = [f"{root}{rank}" for root in roots for rank in (1, 2)]
     raw = query_db(
         """
-        SELECT ts, generic_ticker, contract, px_last::float AS fut_px
+        SELECT ts, generic_ticker, contract, px_last::float AS fut_px, volume::float AS volume
         FROM md.fut_eod
         WHERE generic_ticker = ANY(%s) AND ts >= %s AND px_last IS NOT NULL
         ORDER BY ts
@@ -197,7 +197,9 @@ def load_financing(start: str) -> pl.DataFrame:
 
 
 def delivery_dates(roots: list[str], observed_last: dict[str, dt.date]) -> dict[str, dt.date]:
-    """Assumed delivery date per contract: last business day of the contract month.
+    """Delivery date per contract: its last delivery day as stored in sec.fut_contracts
+    (TU and FV deliver until the third business day of the next month, the rest on the
+    last business day of the contract month), else the last business day of the month.
 
     contract_month comes from sec.fut_contracts where it was populated. Twelve
     contracts (the H5/M5 cycle) never got their metadata pulled, so their
@@ -206,7 +208,7 @@ def delivery_dates(roots: list[str], observed_last: dict[str, dt.date]) -> dict[
     """
     raw = query_db(
         """
-        SELECT contract, generic_ticker AS root, contract_month
+        SELECT contract, generic_ticker AS root, contract_month, last_delivery_date::date AS last_delivery
         FROM sec.fut_contracts
         WHERE generic_ticker = ANY(%s)
         """,
@@ -217,6 +219,9 @@ def delivery_dates(roots: list[str], observed_last: dict[str, dt.date]) -> dict[
     out: dict[str, dt.date] = {}
     for row in known.iter_rows(named=True):
         contract, month = row["contract"], row["contract_month"]
+        if row["last_delivery"] is not None:
+            out[contract] = row["last_delivery"]
+            continue
         if month is None:
             month = _month_from_ticker(contract, row["root"], observed_last.get(contract))
         if month is not None:
@@ -304,6 +309,7 @@ def basket_basis(
     min_days: int = 15,
     cash_close: str = "3pm",
     deferred: bool = False,
+    volume_roll: bool = False,
 ) -> pl.DataFrame:
     """Every deliverable of the chosen contract, each day, priced against the future.
 
@@ -318,7 +324,10 @@ def basket_basis(
     calendar days of its assumed delivery date the deferred contract takes
     over. It keeps the series continuous and keeps implied repo, which
     divides by days-to-delivery, away from its singularity. `deferred` prices
-    the deferred contract (generic rank 2) every day instead.
+    the deferred contract (generic rank 2) every day instead. `volume_roll`
+    takes whichever contract traded more on its previous weekday, the one a
+    desk is actually in; volume crosses before first notice, well ahead of the
+    min_days cutoff.
     """
     roots = list(roots or DELIVERABLE_ROOTS)
 
@@ -348,12 +357,24 @@ def basket_basis(
     candidates = futures.with_columns(
         (pl.col("delivery") - pl.col("ts")).dt.total_days().alias("n_days")
     ).filter(pl.col("n_days") >= min_days)
-    chosen = (
-        candidates.filter(pl.col("rank") == 2) if deferred else
-        candidates.sort(["ts", "root", "rank"])
-        .group_by(["ts", "root"], maintain_order=True)
-        .first()
-    )
+    if deferred:
+        chosen = candidates.filter(pl.col("rank") == 2)
+    elif volume_roll:
+        # Weekend rows are partial Sunday-evening sessions; they are not a prior day.
+        chosen = (
+            candidates.filter(pl.col("ts").dt.weekday() <= 5)
+            .sort("ts")
+            .with_columns(pl.col("volume").shift(1).over("contract").alias("prior_volume"))
+            .sort(["ts", "root", "prior_volume", "rank"], descending=[False, False, True, False], nulls_last=True)
+            .group_by(["ts", "root"], maintain_order=True)
+            .first()
+        )
+    else:
+        chosen = (
+            candidates.sort(["ts", "root", "rank"])
+            .group_by(["ts", "root"], maintain_order=True)
+            .first()
+        )
 
     quotes = (
         chosen.join(baskets, on="contract")
@@ -414,6 +435,7 @@ def net_basis(
     start: str = "2010-01-01",
     min_days: int = 15,
     cash_close: str = "3pm",
+    volume_roll: bool = False,
 ) -> pl.DataFrame:
     """Daily CTD net basis per contract root.
 
@@ -423,7 +445,7 @@ def net_basis(
 
     Bond closes default to 3pm, as in `basket_basis`.
     """
-    priced = basket_basis(roots, start, min_days, cash_close)
+    priced = basket_basis(roots, start, min_days, cash_close, volume_roll=volume_roll)
     ctd = (
         priced.drop_nulls(["implied_repo", "net_basis"])
         .sort(["ts", "root", "implied_repo"], descending=[False, False, True])

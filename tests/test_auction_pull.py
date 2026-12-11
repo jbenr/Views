@@ -57,51 +57,62 @@ class FakeConnection:
         pass
 
 
-def test_dedupe_keeps_latest_published_auction_row():
-    df = pd.DataFrame({
-        "cusip": ["912TEST", "912TEST"],
-        "auction_date": pd.to_datetime(["2026-08-04", "2026-08-04"]),
-        "record_date": pd.to_datetime(["2026-08-04", "2026-08-06"]),
-        "bid_to_cover_ratio": [None, 2.75],
-    })
-
-    result = auctions._dedupe(df)
-
-    assert len(result) == 1
-    assert result.iloc[0]["record_date"] == pd.Timestamp("2026-08-06")
-    assert result.iloc[0]["bid_to_cover_ratio"] == 2.75
+def _td_row(**overrides):
+    row = {field: "" for field in (*auctions.TIMESTAMP_COLUMNS.values(), *auctions.FLOAT_COLUMNS.values(),
+                                   *auctions.DATE_TEXT_COLUMNS.values(), *auctions.TEXT_COLUMNS.values())}
+    row.update(cusip="91282CQA2", competitiveAuctionCloseDate="2026-02-10T00:00:00", issueDate="2026-02-17T00:00:00",
+               maturityDate="2029-02-15T00:00:00", announcementDate="2026-02-04T00:00:00", securityType="Note",
+               floatingRate="No", updatedTimestamp="2026-02-10T13:01:00")
+    row.update(overrides)
+    return row
 
 
-def test_insert_updates_existing_auction_rows():
-    columns = [(name,) for name in (
-        "cusip", "auction_date", "record_date", "bid_to_cover_ratio"
-    )]
+def test_treasurydirect_rows_take_the_tables_column_names_and_formats():
+    out = auctions.to_table(pd.DataFrame([_td_row(interestRate="3.500", spread="")]))
+    row = out.iloc[0]
+    assert row["auction_date"] == pd.Timestamp("2026-02-10")
+    assert row["record_date"] == row["issue_date"] == pd.Timestamp("2026-02-17")  # as Fiscal Data stored it
+    assert row["int_rate"] == 3.5
+    assert row["announcemt_date"] == "2026-02-04"  # a text column: the date alone
+    assert row["floating_rate"] == "No"
+    assert row["spread"] is None  # empty is null, so the upsert keeps what is stored
+
+
+def test_the_latest_updated_row_of_an_auction_is_kept():
+    announced = _td_row(updatedTimestamp="2026-02-04T11:00:00")
+    auctioned = _td_row(interestRate="3.500", updatedTimestamp="2026-02-10T13:01:00")
+    out = auctions.to_table(pd.DataFrame([auctioned, announced]))
+    assert len(out) == 1 and out.iloc[0]["int_rate"] == 3.5
+
+
+def test_insert_updates_existing_auction_rows_without_blanking_them():
+    columns = [(name,) for name in ("cusip", "auction_date", "record_date", "int_rate")]
     cursor = FakeCursor(rows=columns)
     conn = FakeConnection(cursor)
     df = pd.DataFrame({
         "cusip": ["912TEST"],
         "auction_date": [pd.Timestamp("2026-08-04")],
         "record_date": [pd.Timestamp("2026-08-06")],
-        "bid_to_cover_ratio": [2.75],
+        "int_rate": [None],
     })
 
     assert auctions._insert_dataframe(conn, df) == 1
     assert 'DO UPDATE SET' in cursor.sql
-    assert '"record_date" = EXCLUDED."record_date"' in cursor.sql
+    assert '"int_rate" = COALESCE(EXCLUDED."int_rate", "sec"."auctioned_securities"."int_rate")' in cursor.sql
 
 
-def test_incremental_pull_uses_inclusive_record_date_overlap(monkeypatch):
-    max_record_date = dt.datetime(2026, 8, 6)
-    conn = FakeConnection(FakeCursor(one=(max_record_date,)))
-    captured = {}
+def test_incremental_pull_asks_for_recent_and_announced_issues(monkeypatch):
+    asked = {}
 
-    monkeypatch.setattr(auctions, "get_conn", lambda: conn)
-    monkeypatch.setattr(
-        auctions,
-        "fetch_all_auctions",
-        lambda extra_params=None: captured.update(extra_params) or pd.DataFrame(),
-    )
+    def fetch(start, end):
+        asked.update(start=start, end=end)
+        return pd.DataFrame([_td_row(interestRate="3.500")])
+
+    monkeypatch.setattr(auctions, "fetch_issued", fetch)
+    monkeypatch.setattr(auctions, "_upsert", lambda df, what: asked.update(rows=len(df)))
 
     auctions.incremental_update()
 
-    assert captured["filter"] == "record_date:gte:2026-07-30"
+    today = dt.date.today()
+    assert asked == {"start": today - dt.timedelta(days=auctions.WINDOW_BACK_DAYS),
+                     "end": today + dt.timedelta(days=auctions.WINDOW_AHEAD_DAYS), "rows": 1}

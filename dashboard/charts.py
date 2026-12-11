@@ -41,6 +41,7 @@ from utils.viz import Viz
 # requests drawing at once can corrupt it. One chart renders at a time.
 _RENDER_LOCK = threading.RLock()
 _DUAL_THEME = ContextVar("dashboard_dual_chart_theme", default=False)
+_DUAL_THEME_EVERYWHERE = False  # set by dual_theme_all_charts()
 
 
 def dual_theme_charts(render):
@@ -53,6 +54,13 @@ def dual_theme_charts(render):
         finally:
             _DUAL_THEME.reset(token)
     return wrapper
+
+
+def dual_theme_all_charts() -> None:
+    """Render every chart in this process in both palettes: for an app (the research bench) whose
+    charts come from many callbacks, rather than wrapping each in dual_theme_charts."""
+    global _DUAL_THEME_EVERYWHERE
+    _DUAL_THEME_EVERYWHERE = True
 
 
 class _ThemedPng(str):
@@ -390,7 +398,8 @@ def signal_chart(
     size: tuple[float, float] | None = None,
 ) -> str:
     """Residual/OU-z chart with entry threshold bands and the current
-    reading flagged -- base64 PNG. Line is colored red while a sell (short)
+    reading flagged -- base64 PNG. Shaded only past the entry bands: green above
+    +threshold, red below -threshold. Line is colored red while a sell (short)
     signal is firing, green while a buy (long) signal is firing. ``size`` draws
     it at another shape (the dashboard's Deep Dive, one chart to a row); otherwise
     it is the standard half-width chart (the Oven's chart grid)."""
@@ -409,6 +418,7 @@ def signal_chart(
         title=f"{entry_signal} vs entry ({entry_threshold:g} {units})",
         yaxis_title=units,
         residual=True,
+        fill_beyond=entry_threshold,
         hlines=[
             (entry_threshold, f"+{entry_threshold:g}"),
             (-entry_threshold, f"-{entry_threshold:g}"),
@@ -696,7 +706,7 @@ def _png(fig) -> str:
         return base64.b64encode(buf.getvalue()).decode("ascii")
     try:
         light = encode("white")
-        if not _DUAL_THEME.get():
+        if not (_DUAL_THEME_EVERYWHERE or _DUAL_THEME.get()):
             return light
         _dark_figure(fig)
         return _ThemedPng(light, encode(DARK_CHART["canvas"]))

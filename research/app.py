@@ -26,6 +26,7 @@ from dash import ALL, Input, Output, State, ctx, dcc, html, no_update
 
 from dashboard.charts import (
     chart_image,
+    dual_theme_all_charts,
     WINDOW_PRESETS,
     coverage_chart,
     gate_chart,
@@ -94,6 +95,7 @@ DEFAULT_FEATURES: list[str] = []
 BETA_LOOKBACKS = [63, 126, 189, 252, 504]
 DEFAULT_CHART_WINDOW = "6M"
 RESEARCH_CHART_MAX_WIDTH = "1120px"
+CHART_IMG = {"width": "100%", "border": f"1px solid {BORDER}"}  # a chart PNG, shown with chart_image
 DISLOCATION_BETA_LBS = [63, 126, 252]
 DISLOCATION_RESIDUAL_LBS = [5, 10, 20, 40, 60, 100, 126]
 DISLOCATION_NORM_LBS = [63, 126]
@@ -802,10 +804,7 @@ def level_view(
                       window_bars=WINDOW_PRESETS[window], fig_height=4.2)
     return html.Div([
         level_window_nav(window),
-        html.Img(
-            id="research-level-chart", src=f"data:image/png;base64,{png}",
-            style={"width": "100%", "border": f"1px solid {BORDER}"},
-        ),
+        html.Div(chart_image(png, style=CHART_IMG), id="research-level-chart"),
     ], style={"marginBottom": 14, "maxWidth": RESEARCH_CHART_MAX_WIDTH})
 
 
@@ -813,7 +812,7 @@ def weights_view(panel, window: str) -> html.Div:
     """Rolling betas versus fixed ratios, on the main chart's window."""
     beta_cols = panel.beta_diagnostic_cols
     if not beta_cols:
-        return html.Img(id="research-weight-chart", style={"display": "none"})
+        return html.Div(id="research-weight-chart", style={"display": "none"})
     dependent = dependent_leg(panel.target, panel.beta_dependent)
     scale = float(panel.target.legs[dependent])
     priors = {
@@ -823,18 +822,13 @@ def weights_view(panel, window: str) -> html.Div:
     png = hedge_weights_chart(
         panel.data, beta_cols, priors, WINDOW_PRESETS[window], fig_height=3.5
     )
-    return html.Div(html.Img(
-        id="research-weight-chart", src=f"data:image/png;base64,{png}",
-        style={"width": "100%", "border": f"1px solid {BORDER}"},
-    ), style={"marginBottom": 14, "maxWidth": RESEARCH_CHART_MAX_WIDTH})
+    return html.Div(chart_image(png, style=CHART_IMG), id="research-weight-chart",
+                    style={"marginBottom": 14, "maxWidth": RESEARCH_CHART_MAX_WIDTH})
 
 
 def coverage_view(coverage: pl.DataFrame) -> html.Div:
     png = coverage_chart(coverage)
-    return html.Div(html.Img(
-        src=f"data:image/png;base64,{png}",
-        style={"width": "100%", "border": f"1px solid {BORDER}"},
-    ), style={"marginBottom": 14, "maxWidth": RESEARCH_CHART_MAX_WIDTH})
+    return html.Div(chart_image(png, style=CHART_IMG), style={"marginBottom": 14, "maxWidth": RESEARCH_CHART_MAX_WIDTH})
 
 
 SCATTER_WINDOWS = [63, 126, 252, 504]
@@ -912,7 +906,7 @@ def regression_scatter(data: pl.DataFrame, target: str, feature: str, basis: str
     if np.isfinite(fits["past"]["beta"]):
         summary += f" β moved {fits['past']['beta']:.3f} → {fits['latest']['beta']:.3f} from the past to the latest window."
     return html.Div([
-        chart_image(png, style={"width": "100%", "border": f"1px solid {BORDER}"}),
+        chart_image(png, style=CHART_IMG),
         note(periods, "dim"),
         note(summary, "dim"),
     ])
@@ -1412,8 +1406,7 @@ def pnl_heatmap(equity: pl.DataFrame, periods: pl.DataFrame) -> html.Div:
 
 
 def _png_img(png: str) -> html.Img:
-    return html.Img(src=f"data:image/png;base64,{png}", style={"width": "100%", "border": f"1px solid {BORDER}",
-                                                              "marginBottom": 14})
+    return chart_image(png, style={**CHART_IMG, "marginBottom": 14})
 
 
 def pca_view(result: dict, window: int, n_components: int) -> html.Div:
@@ -1521,8 +1514,7 @@ def gate_section(saved_dir: Path, window: str = GATE_WINDOW) -> html.Div:
         return note("Ungated candidate: entries are allowed on every day.", "dim")
     return html.Div([
         level_window_nav(window, prefix="bt-gate-window"),
-        html.Img(id="bt-gate-img", src=f"data:image/png;base64,{png}",
-                 style={"width": "100%", "border": f"1px solid {BORDER}"}),
+        html.Div(chart_image(png, style=CHART_IMG), id="bt-gate-img"),
         note(f"When the frozen candidate may enter: {summary}.", "dim"),
     ], style={"marginBottom": 14, "maxWidth": RESEARCH_CHART_MAX_WIDTH})
 
@@ -2321,8 +2313,8 @@ def gamma_view(result: dict, window: str) -> html.Div:
 
 
 BASIS_BOND_HEADERS = {
-    "bond": "Bond", "cusip": "CUSIP", "wi": "Status", "cf": "CF", "clean": "Price", "yld": "Yield", "gross_32": "Gross (32)",
-    "carry_32": "Carry (32)", "net_32": "Net (32)", "switch_32": "Switch (32)", "timing_32": "Early dlv (32)",
+    "bond": "Bond", "cusip": "CUSIP", "cf": "CF", "clean": "Price", "yld": "Yield", "gross_32": "Gross (32)",
+    "carry_32": "Carry (32)", "delivers": "Delivers", "net_32": "Net (32)", "switch_32": "Switch (32)", "timing_32": "Early dlv (32)",
     "wild_32": "Wild card (32)", "model_32": "Model (32)", "rich_32": "Net − model (32)",
     "implied_repo": "IRR %", "irr_spread_bp": "IRR − fin (bp)",
     "dv01_usd": "DV01 $", "dv01_cf_usd": "DV01/CF $", "p_ctd": "P(CTD)",
@@ -2368,8 +2360,12 @@ def basis_tab() -> html.Div:
              "options. Model is the three added up, in the same 32nds as Net. Net − model above zero means the "
              "market charges more for the options than the model says they are worth (basis rich: a sale); below "
              "zero, less (cheap: a buy).",
+             "Delivers is the day a short holding that bond would deliver it: the first delivery day (early) when "
+             "its carry to delivery is negative, so every day held costs money, else the last (late). Blank for "
+             "bonds not issued yet and for contracts outside the US.",
              "DV01 $ is per contract face; DV01/CF is the DV01 the future would carry if that bond were the one "
-             "delivered. Financing is the front SOFR future, delivery the last business day of the month."),
+             "delivered. Financing is the front SOFR future, delivery the contract's last delivery day: the last "
+             "business day of the month, or for TU and FV the third business day of the next."),
         info("The delivery options",
              "Named as in the Red Book (Burghardt, ch. 3). Switch and quality are two names for one option: the "
              "short delivers whichever bond is cheapest, so any change of CTD while the future still trades is "
@@ -2399,12 +2395,12 @@ def basis_tab() -> html.Div:
              "settlement time."),
         info("Bonds not issued yet",
              "A basket grows until delivery: every new issue auctioned before the last delivery day joins it. "
-             "Those are listed as WI and compete in the matrix. A WI has no price, so its yield is read off the "
+             "Those are marked * and compete in the matrix. A * bond has no price, so its yield is read off the "
              "basket (nearest bond plus the basket's yield slope), its net basis is its forward price at that "
              "yield less future x CF, and gross, carry and IRR are blank.",
-             "WI est. means Treasury has not set the coupon: it is the modelled yield rounded down to an eighth, "
-             "with the CME conversion factor at that coupon, held fixed across the scenarios. est. is a bond "
-             "already issued that the auction table does not have yet."),
+             "Until Treasury sets its coupon at auction, the coupon is estimated too: the modelled yield rounded "
+             "down to an eighth, with the CME conversion factor at that coupon, held fixed across the scenarios. "
+             "A bond already issued that the auction table does not have yet is modelled the same way."),
         info("The CTD matrix",
              "Each bond's forward yield is shifted by a parallel move plus a curve move, the bond is repriced on "
              "the delivery date, and the cheapest is the lowest price / CF. A bond's shift is level + curve × "
@@ -2434,15 +2430,17 @@ def basis_tab() -> html.Div:
 
 def basis_view(result: dict) -> html.Div:
     bonds, ctd, moves, matrix = result["bonds"], result["ctd"], result["moves"], result["matrix"]
-    labels = {b["cusip"]: bond_label(b["coupon"], b["maturity"]) for b in bonds.iter_rows(named=True)}
+    # a bond with no market price (not issued yet, or missing from the auction table) is modelled: marked *
+    labels = {b["cusip"]: ("*" if b["wi"] else "") + bond_label(b["coupon"], b["maturity"])
+              for b in bonds.iter_rows(named=True)}
     colour = {c: basis_pastel(i) for i, c in enumerate(bonds["cusip"])}
     # Treasuries quote the basis in 32nds and DV01 in dollars; other contracts in 100ths and their own currency
     unit, treasury = result["unit"], result["crncy"] == "USD"
     money = "$" if treasury else f"{result['crncy']} "
     headers = {k: v.replace("(32)", f"({unit})").replace("$", money.strip()).replace("CUSIP", "CUSIP" if treasury else "ISIN")
                for k, v in BASIS_BOND_HEADERS.items()}
-    frame = bonds.select(pl.Series("bond", [labels[c] for c in bonds["cusip"]]), "cusip", "wi", "cf", "clean", "yld",
-                         "gross_32", "carry_32", "net_32", "switch_32", "timing_32", "wild_32", "model_32", "rich_32",
+    frame = bonds.select(pl.Series("bond", [labels[c] for c in bonds["cusip"]]), "cusip", "cf", "clean", "yld",
+                         "gross_32", "carry_32", pl.col("delivers").fill_null(""), "net_32", "switch_32", "timing_32", "wild_32", "model_32", "rich_32",
                          "implied_repo", "irr_spread_bp",
                          "dv01_usd", "dv01_cf_usd", (pl.col("p_ctd") * 100).alias("p_ctd")).to_pandas()
     for column, fmt in BASIS_BOND_FORMATS.items():  # a WI has no price, so no gross, carry or IRR
@@ -2450,7 +2448,7 @@ def basis_view(result: dict) -> html.Div:
 
     def bond_style(column, _value, row):
         return {"backgroundColor": colour[row["cusip"]], "color": "#222",
-                **({"textAlign": "left"} if column in ("bond", "cusip", "wi") else {}),
+                **({"textAlign": "left"} if column in ("bond", "cusip") else {}),
                 **({"fontWeight": "bold"} if row["cusip"] == ctd["cusip"] else {})}
 
     # the matrix: rows are curve moves, columns parallel moves; a cell is the colour of its CTD
@@ -2490,7 +2488,7 @@ def basis_view(result: dict) -> html.Div:
     history = new_issue_history(result["root"], asof=result["asof"]) if treasury else None
     if priced < result["basket_size"]:
         notes.append(note(f"{priced} of {result['basket_size']} deliverables are priced on {result['asof']}; "
-                          "the rest are left out or modelled as est.", "warn"))
+                          "the rest are left out or modelled (*).", "warn"))
     return html.Div([
         _stats_bar(stat_block("contract", result["contract"]), stat_block("as of", str(result["asof"])),
                    stat_block("future", f"{result['fut_px']:.4f}"),
@@ -2507,6 +2505,9 @@ def basis_view(result: dict) -> html.Div:
         table(frame, title="deliverable basket · richest IRR first, bonds not issued yet last · gross, carry "
               f"and net basis in {unit}{'nds' if unit == 32 else 'ths'}", columns=list(BASIS_BOND_HEADERS),
               headers=headers, cell_style=bond_style, table_style=BASIS_TIGHT),
+        *([note("* estimated: not issued yet, so no market price. Its yield is read off the basket and its "
+                "forward price and net basis follow from it; until it is auctioned the coupon is estimated too.",
+                "dim")] if priced < bonds.height else []),
         *([note(f"New issues as CTD, {result['root']} since {history['start'][:4]}: a bond issued after "
                 f"its contract went front was the CTD at some point in {history['ever']} of {history['contracts']} "
                 f"contracts, for five or more days in {history['week']}, and on the last day measured in "
@@ -3472,7 +3473,7 @@ def register_callbacks(app) -> None:
                               else jobs.progress_of(name) if jobs.running(name) else {}, caption)
                 for name, caption in (("load", "loading"), ("dis", "searching"), ("bt", "backtesting"))]
 
-    @app.callback(Output("bt-gate-img", "src"), *[Output(f"bt-gate-window-{key}", "style") for key in WINDOW_PRESETS],
+    @app.callback(Output("bt-gate-img", "children"), *[Output(f"bt-gate-window-{key}", "style") for key in WINDOW_PRESETS],
                   *[Input(f"bt-gate-window-{key}", "n_clicks") for key in WINDOW_PRESETS], State("bt-grid", "data"),
                   prevent_initial_call=True)
     def _gate_window(*args):
@@ -3482,7 +3483,7 @@ def register_callbacks(app) -> None:
             return (no_update,) * (1 + len(WINDOW_PRESETS))
         selected = ctx.triggered_id.removeprefix("bt-gate-window-")
         png, _ = gate_png(Path(grid["run_path"]), selected)
-        return (f"data:image/png;base64,{png}" if png else no_update,
+        return (chart_image(png, style=CHART_IMG) if png else no_update,
                 *[btn_style(primary=(key == selected)) for key in WINDOW_PRESETS])
 
     @app.callback(Output("bt-detail", "children"), Input("bt-inspect", "value"), State("bt-grid", "data"))
@@ -4022,8 +4023,8 @@ def register_callbacks(app) -> None:
         }, selected_target
 
     @app.callback(
-        Output("research-level-chart", "src"),
-        Output("research-weight-chart", "src"),
+        Output("research-level-chart", "children"),
+        Output("research-weight-chart", "children"),
         Output("research-level-window", "data"),
         *[
             Output(f"research-level-window-{key}", "style")
@@ -4074,21 +4075,22 @@ def register_callbacks(app) -> None:
             window_bars=WINDOW_PRESETS[selected], fig_height=4.2
         )
         weights_png = (
-            f"data:image/png;base64,{hedge_weights_chart(
+            chart_image(hedge_weights_chart(
                 frame, weight_cols, chart_data.get('weight_priors', {}),
                 WINDOW_PRESETS[selected], fig_height=3.5
-            )}"
+            ), style=CHART_IMG)
             if weight_cols and not inversion_changed
             else no_update
         )
         return (
-            f"data:image/png;base64,{png}", weights_png, selected,
+            chart_image(png, style=CHART_IMG), weights_png, selected,
             *[btn_style(primary=(key == selected)) for key in WINDOW_PRESETS],
         )
 
 
 def build_app():
-    app = make_app(title="Research", sliders=[], body=tabs)
+    dual_theme_all_charts()  # every chart carries a dark copy for the theme toggle
+    app = make_app(title="Research", sliders=[], body=tabs, theme=True)
     register_callbacks(app)
     return app
 

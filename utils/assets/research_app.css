@@ -397,3 +397,16 @@ html.controls-hidden .controls-grid {
     /* 16px stops iOS zooming the page in when a field takes focus */
     .dash-input-element { font-size: 16px !important; }
 }
+
+/* ---- scrollbars beside tables, never over them, every app ------------------------
+   Where scrollbars float over the content (html.overlay-scrollbars, set by research_app.js),
+   a table's scroll box gets room under it, and beside it when it also scrolls down, for the
+   bar to sit in: just outside the last row and column. table_div's boxes and the signal
+   dashboard's sheet. */
+html.overlay-scrollbars div:has(> .viz-table),
+html.overlay-scrollbars .sd-sheet {
+    padding-bottom: 12px;
+}
+html.overlay-scrollbars div:has(> .viz-table)[style*="overflow-y: auto"] {
+    padding-right: 12px;
+}

@@ -30,6 +30,18 @@ def test_a_deliverable_is_wanted_for_the_whole_life_of_every_contract_it_is_in()
     assert windows == {"A": (D(2026, 1, 5), D(2026, 5, 29)), "B": (D(2026, 1, 5), D(2026, 2, 27))}
 
 
+
+def test_a_back_month_bond_is_wanted_from_the_days_its_contract_is_the_deferred_one():
+    # TYM6 is the deferred contract while TYH6 is measured; C is only in TYM6's basket
+    futures = pl.DataFrame({"ts": [D(2026, 1, 5), D(2026, 1, 5), D(2026, 2, 27), D(2026, 2, 27)],
+                            "contract": ["TYH6", "TYM6", "TYH6", "TYM6"], "rank": [1, 2, 1, 2]},
+                           schema_overrides={"rank": pl.Int8})
+    nb = _nb([(D(2026, 1, 5), "TYH6"), (D(2026, 2, 27), "TYH6")])
+    baskets = pl.DataFrame({"contract": ["TYH6", "TYM6"], "cusip": ["A", "C"], "cf": [0.9, 0.9]})
+    days = pl.concat([nb, dlv.deferred_days(futures)])
+    windows = {r["cusip"]: (r["lo"], r["hi"]) for r in dlv.basket_windows(days, baskets).iter_rows(named=True)}
+    assert windows == {"A": (D(2026, 1, 5), D(2026, 2, 27)), "C": (D(2026, 1, 5), D(2026, 2, 27))}
+
 def test_pulls_cover_new_bonds_fully_and_stored_bonds_only_forward():
     windows = pl.DataFrame({"cusip": ["new", "open", "done", "short"],
                             "lo": [D(2025, 1, 2), D(2026, 3, 2), D(2024, 1, 2), D(2024, 1, 2)],

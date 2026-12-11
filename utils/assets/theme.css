@@ -38,6 +38,12 @@ html[data-theme="dark"] .themed .shimmer-loader__mark {
     }
 }
 html[data-theme="dark"] .themed img[data-chart-dark] { border-color: var(--theme-border) !important; }
+/* Plotly charts (dcc.Graph): canvas, ink and rules; the traces keep their colours */
+html[data-theme="dark"] .themed .js-plotly-plot .main-svg { background: var(--theme-page) !important; }
+html[data-theme="dark"] .themed .js-plotly-plot rect.bg { fill: var(--theme-page) !important; }
+html[data-theme="dark"] .themed .js-plotly-plot .modebar-group { background: transparent !important; }
+html[data-theme="dark"] .themed .js-plotly-plot :is(.gtitle, .xtitle, .ytitle, .xtick text, .ytick text, .legendtext) { fill: var(--theme-text) !important; }
+html[data-theme="dark"] .themed .js-plotly-plot :is(.gridlayer path, .zerolinelayer path) { stroke: var(--theme-border) !important; }
 
 /* tabs, table headers, buttons and their edges */
 html[data-theme="dark"] .themed :is(.tab, .viz-table th) {
@@ -52,6 +58,9 @@ html[data-theme="dark"] .themed :is(button, .tab, .viz-table, .viz-table th, .vi
     border-color: var(--theme-border) !important;
 }
 html[data-theme="dark"] .themed .folder-tabs { --folder-rule: var(--theme-border); }
+/* the research Basis tab's CTD matrix: the unmoved row and column (#222) and today's cell (red) */
+html[data-theme="dark"] .themed .viz-table td[style*="solid rgb(34, 34, 34)"] { border-color: var(--theme-dim) !important; }
+html[data-theme="dark"] .themed .viz-table td[style*="solid rgb(208, 2, 27)"] { border-color: #D0021B !important; }
 html[data-theme="dark"] .themed .tab.tab--selected {
     color: var(--theme-accent) !important;
     background: var(--theme-accent-bg) !important;

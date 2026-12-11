@@ -524,6 +524,7 @@ class Viz:
         interval: str = None,
         show_endpoint_marker: bool = True,
         residual: bool = False,
+        fill_beyond: Optional[float] = None,
         nas: bool = True,
         hlines: Optional[list] = None,
         linestyles: Optional[dict] = None,
@@ -559,6 +560,8 @@ class Viz:
                              "label": "long entry", "color": "#27AE60", "marker": "^"}]
         line_colors : optional {col_name: hex_color} override for a series' line
                (and its endpoint flag), replacing the default palette color.
+        fill_beyond : with residual=True, shade only past +/- this value (green above
+               +fill_beyond, red below -fill_beyond) instead of either side of zero.
         """
         cols = cols or df.select_dtypes(include=[np.number]).columns.tolist()
         left = left or []
@@ -622,14 +625,15 @@ class Viz:
 
                 if residual and not bar and len(cols) == 1:
                     target.axhline(y=0, color='#666', linestyle=':', linewidth=1)
+                    hi = abs(fill_beyond) if fill_beyond is not None else 0
                     target.fill_between(
-                        plot_series.index, 0, plot_series,
-                        where=plot_series >= 0,
+                        plot_series.index, hi, plot_series,
+                        where=plot_series >= hi,
                         interpolate=True, color='#27AE60', alpha=0.15,
                     )
                     target.fill_between(
-                        plot_series.index, 0, plot_series,
-                        where=plot_series < 0,
+                        plot_series.index, -hi, plot_series,
+                        where=plot_series < -hi,
                         interpolate=True, color='#C0392B', alpha=0.15,
                     )
 
