@@ -132,7 +132,7 @@ $spot = Wait-Window { Get-Process Spotify -ErrorAction SilentlyContinue | Where-
 # Chrome: open a new window and pick it out from any Chrome windows that already existed
 function Get-ChromeWindows { [Win]::WindowsOf([int[]]@(Get-Process chrome -ErrorAction SilentlyContinue | ForEach-Object Id)) }
 $chromeBefore = @(Get-ChromeWindows)
-Start-Process $Chrome -ArgumentList '--new-window'
+Start-Process $Chrome -ArgumentList '--new-window', '--profile-directory=Default'   # a profile skips the picker
 $deadline = (Get-Date).AddSeconds(30)
 do {
     Start-Sleep -Milliseconds 200
