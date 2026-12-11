@@ -11,12 +11,15 @@ from __future__ import annotations
 import datetime as dt
 import os
 import json
+import re
+import threading
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import polars as pl
 
+from utils.futures_implied import CLOSE_IN, TENORS, combo_error_sd, errors, last_close, otr_yield, root_history
 from utils.helpers import query_db
 from utils.market_data import long_to_wide
 
@@ -74,6 +77,7 @@ def pull(today: dt.date | None = None) -> pl.DataFrame:
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+    pull_implied(today)
     return frame
 
 
@@ -153,3 +157,135 @@ def board(frame: pl.DataFrame) -> dict[str, list[dict]]:
 def asof(frame: pl.DataFrame) -> dt.date | None:
     """The newest bar any headline series has."""
     return None if frame.is_empty() else frame["ts"][-1]
+
+
+# ── futures-implied board ─────────────────────────────────────────────────────
+# The same yields, curves and flies read off live futures through each contract's
+# basis to its on-the-run issue (utils.futures_implied). The basis is taken at the
+# last 3pm close and cached on Ref; live prices come from the IBKR quotes.
+
+IMPLIED_LOOKBACK = dt.timedelta(days=400)  # a year of daily errors, plus the close before it
+IMPLIED_RETRY = dt.timedelta(minutes=15)  # how often a stale basis tries the database again
+_implied_memo: dict = {}
+_implied_refresh = {"lock": threading.Lock(), "tried": None, "thread": None}
+
+
+def _implied_path() -> Path:
+    return _cache_path().with_name("futures_implied.json")
+
+
+def implied_weights() -> dict[str, dict[str, dict[str, float]]]:
+    """The board's lines that futures cover, each as tenor weights: a yield is itself,
+    a curve long minus short, a fly 2*belly - wings. No future reads the 3y."""
+    def tenors(name):
+        return [f"{n}y" for n in re.findall(r"\d+", name)]
+
+    curves = {k: dict(zip(tenors(k), (-1.0, 1.0))) for k in CURVES if set(tenors(k)) <= set(TENORS)}
+    flies = {_name(a, b, c): {a: -1.0, b: 2.0, c: -1.0} for a, b, c in FLIES if {a, b, c} <= set(TENORS)}
+    return {"yields": {k: {k: 1.0} for k in YIELDS if k in TENORS}, "curves": curves, "flies": flies}
+
+
+def pull_implied(today: dt.date | None = None) -> dict:
+    """Each listed contract's basis at the last 3pm close, and every line's typical
+    error (sd over the last year, in bp, of the settle read through the prior close's
+    basis against the 3pm yield), cached for the live board."""
+    today = today or dt.date.today()
+    start = (today - IMPLIED_LOOKBACK).isoformat()
+    contracts, errs = [], None
+    for tenor, root in TENORS.items():
+        hist = root_history(root, start)
+        contracts += [{"tenor": tenor, "root": root, "contract": r["contract"], "ts": r["ts"].isoformat(),
+                       "cusip": r["cusip"], "coupon": r["coupon"], "maturity": r["maturity"].isoformat(),
+                       "cf": r["cf"], "settle": r["fut_px"], "otr_close_px": r["otr_px"], "basis": r["basis"],
+                       "y_close": r["y_otr"]}
+                      for r in last_close(hist).iter_rows(named=True)]
+        err = errors(hist).rename({"err_bp": tenor})
+        errs = err if errs is None else errs.join(err, on="ts", how="full", coalesce=True)
+    year = errs.filter(pl.col("ts") > errs["ts"].max() - dt.timedelta(days=365))
+    err_sd = {name: combo_error_sd(year, w) for group in implied_weights().values() for name, w in group.items()}
+    payload = {"contracts": contracts, "err_sd": err_sd}
+    path = _implied_path()
+    temporary = path.with_name(f".{path.stem}.{uuid4().hex}.json")
+    try:
+        temporary.write_text(json.dumps(payload))
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return payload
+
+
+def implied_cached() -> dict | None:
+    """The last `pull_implied`, read again only when the file changes: the live board asks every second."""
+    path = _implied_path()
+    if not path.exists():
+        return None
+    mtime = path.stat().st_mtime
+    if _implied_memo.get("mtime") != mtime:
+        _implied_memo.update(mtime=mtime, payload=json.loads(path.read_text()))
+    return _implied_memo["payload"]
+
+
+def expected_close(now: dt.datetime | None = None) -> dt.date:
+    """The latest close that should be in: today once CLOSE_IN has passed in New York
+    on a weekday, else the weekday before."""
+    now = now or dt.datetime.now(ZoneInfo("America/New_York"))
+    day = now.date() if now.time() >= CLOSE_IN else now.date() - dt.timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= dt.timedelta(days=1)
+    return day
+
+
+def _pull_implied_quietly() -> None:
+    try:
+        pull_implied()
+    except Exception:  # db down or the close not in yet: the board keeps its basis and says which close it is
+        pass
+
+
+def refresh_implied_if_stale(now: dt.datetime | None = None) -> bool:
+    """Start `pull_implied` in the background when the cached basis predates the
+    latest close, at most once per IMPLIED_RETRY, so the basis follows each new 3pm
+    close without a Ref. True when a refresh was started."""
+    now = now or dt.datetime.now(ZoneInfo("America/New_York"))
+    cache = implied_cached()
+    have = max((c["ts"] for c in cache["contracts"]), default=None) if cache else None
+    if have is not None and dt.date.fromisoformat(have) >= expected_close(now):
+        return False
+    state = _implied_refresh
+    with state["lock"]:
+        busy = state["thread"] is not None and state["thread"].is_alive()
+        if busy or (state["tried"] is not None and now - state["tried"] < IMPLIED_RETRY):
+            return False
+        state["tried"] = now
+        state["thread"] = threading.Thread(target=_pull_implied_quietly, name="futures-implied", daemon=True)
+        state["thread"].start()
+    return True
+
+
+def implied_board(cache: dict, prices: dict[str, float]) -> dict:
+    """Yields, curves and flies from live futures prices ({Bloomberg contract: price}):
+    rows of {name, level, chg, err}, levels as in `board` (yields %, the rest bps), chg
+    against the 3pm close in bps, err the line's typical error in bps. Also the close
+    the basis was taken at, and each tenor's working ("legs": the cached close row plus
+    the live price, the on-the-run price it implies and that price's yield)."""
+    now, close, legs = {}, {}, {}
+    for c in cache["contracts"]:
+        px = prices.get(c["contract"])
+        if px is None:
+            continue
+        row = {**c, "ts": dt.date.fromisoformat(c["ts"]), "maturity": dt.date.fromisoformat(c["maturity"])}
+        now[c["tenor"]], close[c["tenor"]] = otr_yield(px, row), c["y_close"]
+        legs[c["tenor"]] = {**row, "px": px, "otr_px": px * c["cf"] + c["basis"], "y": now[c["tenor"]]}
+
+    def line(name, weights):
+        if not set(weights) <= set(now):
+            return dict(name=name, level=None, chg=None, err=cache["err_sd"].get(name))
+        level = sum(w * now[t] for t, w in weights.items())
+        chg = sum(w * (now[t] - close[t]) for t, w in weights.items()) * 100
+        return dict(name=name, level=level if len(weights) == 1 else level * 100, chg=chg,
+                    err=cache["err_sd"].get(name))
+
+    out = {group: [line(n, w) for n, w in lines.items()] for group, lines in implied_weights().items()}
+    out["close"] = max((c["ts"] for c in cache["contracts"]), default=None)
+    out["legs"] = legs
+    return out

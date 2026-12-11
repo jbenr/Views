@@ -105,6 +105,20 @@ def load_futures(roots: list[str], start: str) -> pl.DataFrame:
     ).drop("generic_ticker")
 
 
+def volume_front(futures: pl.DataFrame) -> pl.DataFrame:
+    """Per (ts, root), the contract that traded more on its previous weekday: the one
+    a desk is actually in. `futures` is `load_futures` output, or rows of it."""
+    # Weekend rows are partial Sunday-evening sessions; they are not a prior day.
+    return (
+        futures.filter(pl.col("ts").dt.weekday() <= 5)
+        .sort("ts")
+        .with_columns(pl.col("volume").shift(1).over("contract").alias("prior_volume"))
+        .sort(["ts", "root", "prior_volume", "rank"], descending=[False, False, True, False], nulls_last=True)
+        .group_by(["ts", "root"], maintain_order=True)
+        .first()
+    )
+
+
 def load_baskets(roots: list[str]) -> pl.DataFrame:
     """Deliverable baskets: contract, cusip (8-char), conversion factor.
 
@@ -360,15 +374,7 @@ def basket_basis(
     if deferred:
         chosen = candidates.filter(pl.col("rank") == 2)
     elif volume_roll:
-        # Weekend rows are partial Sunday-evening sessions; they are not a prior day.
-        chosen = (
-            candidates.filter(pl.col("ts").dt.weekday() <= 5)
-            .sort("ts")
-            .with_columns(pl.col("volume").shift(1).over("contract").alias("prior_volume"))
-            .sort(["ts", "root", "prior_volume", "rank"], descending=[False, False, True, False], nulls_last=True)
-            .group_by(["ts", "root"], maintain_order=True)
-            .first()
-        )
+        chosen = volume_front(candidates)
     else:
         chosen = (
             candidates.sort(["ts", "root", "rank"])
