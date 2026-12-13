@@ -82,7 +82,9 @@ async def collect(ib, account):
     positions = await ib.reqPositionsAsync()
     # connectAsync already downloads the portfolio for its selected account.
     # Re-requesting an existing subscription may not send another end marker.
-    if positions and not ib.portfolio(account):
+    # IBKR keeps listing a position closed today at quantity 0 while the portfolio
+    # drops it: only a position still held means the portfolio is missing.
+    if any(p.position for p in positions if p.account == account) and not ib.portfolio(account):
         await asyncio.wait_for(ib.reqAccountUpdatesAsync(account), 10)
     orders = await ib.reqAllOpenOrdersAsync()
     warnings = []
@@ -108,7 +110,7 @@ async def collect(ib, account):
                            for p in positions if p.account == account],
                 orders=[order_row(t) for t in orders if t.order.account == account],
                 completed_orders=[order_row(t) for t in completed if t.order.account == account],
-                fills=[dict(**contract_row(f.contract), exec_id=f.execution.execId,
+                fills=[dict(**contract_row(f.contract), exec_id=f.execution.execId, order_id=f.execution.orderId,
                             perm_id=f.execution.permId, order_ref=f.execution.orderRef,
                             time=str(f.time), side=f.execution.side,
                             quantity=str(f.execution.shares), price=f.execution.price)

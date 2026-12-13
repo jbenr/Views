@@ -40,6 +40,7 @@ from dashboard.charts import (
     regression_scatter_chart,
     residual_bars_chart,
     xy_chart,
+    scatter_chart,
 )
 from dataclasses import asdict
 from research.regimes import REGIMES, STATES, RegimeParams, regime_column, regimes, with_regimes
@@ -53,6 +54,9 @@ from research.cross_market import (LOOKBACKS as XM_LOOKBACKS, MARKETS as XM_MARK
 from research.basis_basket import (CURVE_CHOICES as BASIS_CURVES, LOOKBACKS as BASIS_LOOKBACKS,
                                    ROOTS as BASIS_ROOTS, new_issue_history, study as basis_study)
 from research.gamma import CFTC_LOOKBACKS as GAMMA_CFTC_LOOKBACKS, study as gamma_study
+from research.strips import (HORIZONS as ST_HORIZONS, TENOR_BUCKETS as ST_BUCKETS, default_bond as st_default_bond,
+                             scorecard as st_scorecard, study as strips_study, tenor_bucket as st_bucket,
+                             tenor_series as st_tenor_series)
 
 from research.panel import (
     BETA_LOOKBACK,
@@ -2021,15 +2025,17 @@ def _stats_bar(*blocks) -> html.Div:
                                          "paddingBottom": 12, "borderBottom": f"1px solid {BORDER}"})
 
 
-def _idio_layout(title: str, what: str, controls: html.Div, prefix: str) -> html.Div:
+def _idio_layout(title: str, what: str, controls: html.Div, prefix: str, body=None) -> html.Div:
+    """Banner, the controls column and the output column. `body` replaces the default output column (the chart
+    window and one `{prefix}-out` area) for a tab that lays out its own sections."""
     return html.Div([
         html.Div([html.Div(title.upper(), style=HEADING), note(what, "dim")], className="research-banner",
                  style={"display": "block"}),
         html.Div(style={"display": "grid", "gridTemplateColumns": "300px minmax(0, 1fr)", "gap": 26,
                         "alignItems": "start"}, children=[
             controls,
-            html.Div([level_window_nav(IDIO_WINDOW, prefix=f"{prefix}-window"),
-                      loader(html.Div(id=f"{prefix}-out"))]),
+            body if body is not None else html.Div([level_window_nav(IDIO_WINDOW, prefix=f"{prefix}-window"),
+                                                    loader(html.Div(id=f"{prefix}-out"))]),
         ]),
         dcc.Store(id=f"{prefix}-shown"),
         dcc.Store(id=f"{prefix}-window", data=IDIO_WINDOW),
@@ -2645,6 +2651,252 @@ def cross_market_view(result: dict, market: str, window: str) -> html.Div:
     ])
 
 
+ST_MEASURES = {"recon": "vs reconstitution", "rich": "vs C-STRIP curve", "corpus": "corpus premium"}
+ST_TITLES = {"recon": "whole bond against reconstitution (own P-STRIP)",
+             "rich": "whole bond against the C-STRIP curve",
+             "corpus": "corpus premium: P-STRIP yield below the C-STRIP curve"}
+ST_CHOICES = {  # each section's buttons: {store id: ({key: label}, default)}
+    "st-view": ({**ST_MEASURES, "yields": "STRIPS yields"}, "recon"),
+    "st-tenor": ({t: t for t in ST_BUCKETS}, "10y"),
+    "st-measure": (ST_MEASURES, "recon"),
+    "st-horizon": ({str(h): f"{h}d" for h in ST_HORIZONS}, "10"),
+}
+ST_MIN_YEARS = 1.0  # curve charts leave out bonds this close to maturity: a few cents there is many bp
+ST_HEADERS = {
+    "bond": "Bond", "cusip": "CUSIP", "tenor": "Tenor", "years": "Years", "clean": "Clean", "dirty": "Dirty",
+    "recon_value": "Recon value", "recon_32": "vs recon (32)", "recon_bp": "vs recon (bp)",
+    "strip_value": "C-curve value", "rich_32": "vs C curve (32)", "rich_bp": "vs C curve (bp)",
+    "corpus_32": "Corpus prem (32)", "corpus_bp": "Corpus prem (bp)", "chg": "20d chg (bp)", "z": "z",
+}
+ST_FORMATS = {"years": "{:.2f}", "clean": "{:.3f}", "dirty": "{:.3f}", "recon_value": "{:.3f}",
+              "recon_32": "{:+.1f}", "recon_bp": "{:+.2f}", "strip_value": "{:.3f}", "rich_32": "{:+.1f}",
+              "rich_bp": "{:+.2f}", "corpus_32": "{:+.1f}", "corpus_bp": "{:+.1f}", "chg": "{:+.2f}", "z": "{:+.2f}"}
+ST_TENOR_HEADERS = {
+    "tenor": "Tenor", "years": "Years left", "bonds": "Bonds", "p_strips": "With P-STRIP",
+    "recon_median": "vs recon median", "recon_mean": "vs recon mean", "rich_median": "vs C curve median",
+    "rich_mean": "vs C curve mean", "corpus_median": "Corpus median", "corpus_mean": "Corpus mean",
+}
+ST_SCORE_HEADERS = {
+    "tenor": "Tenor", "years": "Years left", "days": "Days", "now": "Median now (bp)", "half_life": "Half-life (d)",
+    "revert": "Reverts: corr", "revert_t": "t", "leads_yield": "Leads yield: corr", "leads_yield_t": "t",
+    "bonds_revert": "Bonds revert: corr", "bond_pairs": "Bond-days",
+}
+ST_SCORE_FORMATS = {"now": "{:+.2f}", "half_life": "{:.1f}", "revert": "{:+.2f}", "revert_t": "{:+.1f}",
+                    "leads_yield": "{:+.2f}", "leads_yield_t": "{:+.1f}", "bonds_revert": "{:+.2f}",
+                    "bond_pairs": "{:,.0f}"}
+
+
+def choice_nav(store_id: str, label: str, choices: dict, current: str) -> html.Div:
+    """A row of buttons picking one of `choices` ({key: label}); the pick is kept in dcc.Store `store_id`."""
+    return html.Div(style={"display": "flex", "gap": 8, "marginBottom": 8, "alignItems": "center", "flexWrap": "wrap"},
+                    children=[
+                        html.Span(label, style={"fontSize": 10, "color": DIM, "textTransform": "uppercase",
+                                                "marginRight": 2, "minWidth": 96}),
+                        *[html.Button(text, id=f"{store_id}-{key}", n_clicks=0, className="ref-btn",
+                                      style=btn_style(primary=(key == current))) for key, text in choices.items()],
+                        dcc.Store(id=store_id, data=current)])
+
+
+def _formatted(frame: pl.DataFrame, formats: dict):
+    """`frame` as pandas with each column in `formats` written out; missing values blank."""
+    out = frame.to_pandas()
+    for column, fmt in formats.items():
+        if column in out.columns:
+            out[column] = out[column].map(lambda v, fmt=fmt: "" if v is None or v != v else fmt.format(v))
+    return out
+
+
+def strips_tab() -> html.Div:
+    controls = html.Div([
+        html.Button("Update", id="st-run", n_clicks=0, className="ref-btn",
+                    style={**btn_style(primary=True), "width": "100%", "marginTop": 4, "marginBottom": 14}),
+        info("What the strips package is",
+             "A coupon Treasury is a package of zeros. Each coupon is a coupon STRIP (C-STRIP): fungible, one CUSIP "
+             "per payment date whichever bond paid it. The principal is the bond's own principal STRIP (P-STRIP, its "
+             "corpus), which only that bond's principal makes.",
+             "Reconstitution: coupons on C-STRIPS, principal on the bond's own P-STRIP. That is what rebuilding the "
+             "bond at the Fed costs, so the bond against it is the strip / reconstitution arbitrage before costs. "
+             "Only for bonds whose P-STRIP trades (some of the issue has been stripped).",
+             "C-STRIP curve: every cash flow, principal included, on C-STRIPS. Every bond gets a value. The two "
+             "differ by the corpus premium, the P-STRIP's yield below the C-STRIP curve's on the same date: "
+             "vs C curve = vs recon + corpus premium."),
+        info("Reading the numbers",
+             "Rich is positive: the bond costs more than its strips (buy the strips, reconstitute, sell the bond). "
+             "Cheap is negative (buy the bond, strip it, sell the pieces). 32 is 32nds per 100 face; bp is the "
+             "parallel shift of the strip curve that reprices the package to the bond, comparable along the curve.",
+             "Bond dirty price is the close plus accrued at T+1, the settlement STRIP prices are for. Mid against "
+             "mid: bid/ask on long STRIPS is a few 32nds, and Fed fees and financing are left out, so small numbers "
+             "are not an arbitrage. Bold rows are on-the-run. z is against the bond's own history so far."),
+        info("Points of the curve",
+             "A tenor is the bonds with this many years left: " + ", ".join(
+                 f"{t} {lo:g}-{hi:g}" for t, (lo, hi) in ST_BUCKETS.items()) + ". Its median, mean and quartiles "
+             "are taken each day, so bonds roll from one tenor into the next as they age.",
+             "The 10y point holds the 10y notes and the old 30y bonds maturing 2035-39, whose P-STRIPS trade far "
+             "richer than the notes': its mean and median can sit apart."),
+        info("Is it a signal?",
+             "Each tenor's median is tested from the next close: a value seen at today's close is acted on "
+             "tomorrow. Reverts: correlation of the median with its own change over the next h days; negative "
+             "means it comes back. Half-life is from an AR(1) on the daily median.",
+             "Leads yield: correlation with the change in that tenor's generic yield (USGG) over the same days; "
+             "positive means bonds rich to their strips came before a higher yield. Bonds revert: each bond's z "
+             "against its own history so far against its own change, pooled over the tenor's bonds.",
+             "Windows overlap, so t counts only non-overlapping windows (days / h). History starts May 2026: "
+             "a few months of one regime, descriptive only."),
+        info("Data and gaps",
+             "C-STRIP prices start 2026-05-08, so the history does too. STRIPS whose price and yield imply a "
+             "maturity well away from the stored one are set aside and listed under Bonds: sec.strips stores the "
+             "wrong maturity for several C-STRIPS (the first-coupon TINT override in data_pull/pull_strips.py).",
+             "Notes with nothing stripped have no P-STRIP price, so no reconstitution value. Settlement skips "
+             "weekends, not holidays. Days when under 90% of the usual bonds price are dropped: on bond-market "
+             "holidays Bloomberg keeps stale closes for some bonds beside a full set of STRIPS."),
+    ], className="research-controls")
+    nav = {store: choice_nav(store, label, *ST_CHOICES[store]) for store, label in
+           (("st-view", "chart"), ("st-tenor", "tenor"), ("st-measure", "value"), ("st-horizon", "signal horizon"))}
+    body = html.Div([
+        html.Div(id="st-head"),
+        heading("curve today"), nav["st-view"], loader(html.Div(id="st-curve-out")),
+        html.Div(heading("by tenor"), style={"marginTop": 24}), nav["st-tenor"], nav["st-measure"], nav["st-horizon"],
+        level_window_nav(IDIO_WINDOW, prefix="st-window"), loader(html.Div(id="st-tenor-out")),
+        html.Div(heading("bonds"), style={"marginTop": 24}),
+        html.Div(field("bond history", dcc.Dropdown(id="st-bond", clearable=False,
+                                                    placeholder="fills when the tab loads")), style={"maxWidth": 360}),
+        loader(html.Div(id="st-bond-out")),
+        dcc.Store(id="st-loaded"),
+    ])
+    return _idio_layout("STRIPS valuation", "Each Treasury against the STRIPS that rebuild it, point by point along "
+                        "the curve: rich means the whole bond costs more than its pieces.", controls, "st", body=body)
+
+
+def strips_options(today: pl.DataFrame) -> list[dict]:
+    return [{"label": f"{bond_label(r['coupon'], r['maturity'])} · {r['tenor']}{' OTR' if r['otr'] else ''}",
+             "value": r["cusip"]} for r in today.sort("maturity").iter_rows(named=True)]
+
+
+def strips_head(result: dict) -> html.Div:
+    today = result["today"]
+    return _stats_bar(stat_block("as of", str(result["asof"])), stat_block("bonds", f"{today.height}"),
+                      stat_block("with a priced P-STRIP", f"{today['recon_bp'].is_not_null().sum()}"),
+                      stat_block("STRIPS set aside", f"{result['set_aside'].height}"),
+                      stat_block("history from", str(result["start"])))
+
+
+def strips_curve_view(result: dict, view: str) -> html.Div:
+    """Today along the curve: the chosen scatter, then every tenor's median and mean."""
+    today, curve = result["today"], result["curve"]
+    shown = today.filter(pl.col("years") >= ST_MIN_YEARS)
+    otr_labels = lambda frame, col: [(r["years"], r[col], r["tenor"])  # noqa: E731
+                                     for r in frame.filter(pl.col("otr")).iter_rows(named=True)]
+    if view in ("recon", "rich"):
+        bp = f"{view}_bp"
+        priced = shown.drop_nulls(bp)
+        otr, off = priced.filter(pl.col("otr")), priced.filter(~pl.col("otr"))
+        png = scatter_chart({"off-the-run": (off["years"].to_list(), off[bp].to_list()),
+                             "on-the-run": (otr["years"].to_list(), otr[bp].to_list())},
+                            f"{ST_TITLES[view]}, by maturity · bp, rich +", "years to maturity", "bp",
+                            labels=otr_labels(otr, bp))
+    elif view == "corpus":
+        corpus = shown.drop_nulls("corpus_bp")
+        bond_corpus = pl.col("tenor").is_in(["20y", "30y"])  # P-STRIPS of bonds (20y, 30y) and of notes trade apart
+        png = scatter_chart({f"{kind} P-STRIPS": (part["years"].to_list(), part["corpus_bp"].to_list())
+                             for kind, part in (("note", corpus.filter(~bond_corpus)), ("bond", corpus.filter(bond_corpus)))},
+                            f"{ST_TITLES['corpus']}, by maturity · bp", "years to maturity", "bp",
+                            labels=otr_labels(corpus, "corpus_bp"))
+    else:
+        c_strips, p_strips = (curve.filter((pl.col("kind") == k) & (pl.col("years") > 0)).drop_nulls("yld") for k in "CP")
+        png = scatter_chart({"C-STRIPS": (c_strips["years"].to_list(), c_strips["yld"].to_list()),
+                             "P-STRIPS": (p_strips["years"].to_list(), p_strips["yld"].to_list())},
+                            "STRIPS yields by maturity (Bloomberg, semiannual)", "years to maturity", "%",
+                            colors={"C-STRIPS": C2, "P-STRIPS": ORANGE}, zero=False)
+    tenors = _formatted(result["tenors"], {c: "{:+.2f}" for c in result["tenors"].columns if c.endswith(("_median", "_mean"))})
+    return html.Div([
+        _png_img(png),
+        table(tenors, title="points of the curve today · median and mean in bp, rich + · corpus premium only where "
+              "the P-STRIP trades", columns=list(ST_TENOR_HEADERS), headers=ST_TENOR_HEADERS,
+              cell_style=lambda column, _v, _r: {"textAlign": "left"} if column in ("tenor", "years") else None,
+              table_style=BASIS_TIGHT),
+        note(f"The chart leaves out bonds under {ST_MIN_YEARS:g} year to maturity; the tables keep them.", "dim"),
+    ])
+
+
+def strips_tenor_view(result: dict, tenor: str, measure: str, horizon: int, window: str) -> html.Div:
+    """One point of the curve: its history, whether it carries information, and its bonds today."""
+    history, yields, valued = result["history"], result["yields"], result["valued"]
+    lo, hi = ST_BUCKETS[tenor]
+    name = ST_MEASURES[measure]
+    zero = [{"value": 0.0, "style": "solid", "color": DIM}]
+    series = st_tenor_series(history, yields, tenor, measure, horizon)
+    if series.is_empty():
+        return note(f"No bonds in the {tenor} point for this measure.", "warn")
+    since = window_start(series["ts"], window)
+    shown = series if since is None else series.filter(pl.col("ts") >= since)
+    lines = {"median": ORANGE, "mean": C2, "25th pct": DIM, "75th pct": DIM}
+    scores = st_scorecard(history, valued, yields, measure, horizon)
+    pairs = series.drop_nulls(["median", "ahead", "yield_ahead"])
+    bonds = result["today"].with_columns(st_bucket()).filter(pl.col("bucket") == tenor)
+    labels = {c: bond_label(k, m) for c, k, m in bonds.select("cusip", "coupon", "maturity").iter_rows()}
+    columns = ["bond", "cusip", "tenor", "years", f"{measure}_32", f"{measure}_bp", "chg", "z"]
+    frame = bonds.select(pl.Series("bond", [labels[c] for c in bonds["cusip"]], dtype=pl.String), "cusip", "tenor",
+                         "otr", "years", f"{measure}_32", f"{measure}_bp", pl.col(f"{measure}_chg20").alias("chg"),
+                         pl.col(f"{measure}_z").alias("z"))
+    return html.Div([
+        _png_img(series_chart(shown.select("ts", "median", "mean", pl.col("p25").alias("25th pct"),
+                                           pl.col("p75").alias("75th pct")), list(lines),
+                              f"{tenor} point ({lo:g}-{hi:g} years left) · {ST_TITLES[measure]} · bp, rich +",
+                              hlines=zero, line_colors=lines, fig_height=3.8)),
+        table(_formatted(scores, ST_SCORE_FORMATS),
+              title=f"is {name} a signal? every tenor, {horizon} days ahead from tomorrow's close · reverts < 0 and "
+              "leads yield ≠ 0 would be information · bold = chosen tenor",
+              columns=list(ST_SCORE_HEADERS), headers=ST_SCORE_HEADERS, table_style=BASIS_TIGHT,
+              cell_style=lambda column, _v, row: {**({"textAlign": "left"} if column in ("tenor", "years") else {}),
+                                                  **({"fontWeight": "bold"} if row["tenor"] == tenor else {})}),
+        _png_img(scatter_chart({"days": (pairs["median"].to_list(), pairs["ahead"].to_list())},
+                               f"{tenor}: median {name} today against its own change over the next {horizon} days",
+                               f"median {name} today (bp)", f"its change over {horizon} days (bp)")),
+        _png_img(scatter_chart({"days": (pairs["median"].to_list(), pairs["yield_ahead"].to_list())},
+                               f"{tenor}: median {name} today against the {tenor} yield's change over the next "
+                               f"{horizon} days", f"median {name} today (bp)", f"{tenor} yield change (bp)")),
+        table(_formatted(frame, ST_FORMATS), title=f"{tenor} point's bonds today · {name} · bold = on-the-run",
+              columns=columns, headers=ST_HEADERS, table_style=BASIS_TIGHT,
+              cell_style=lambda column, _v, row: {**({"textAlign": "left"} if column in ("bond", "cusip", "tenor") else {}),
+                                                  **({"fontWeight": "bold"} if row["otr"] else {})})
+        if not frame.is_empty() else note(f"No bonds in the {tenor} point today.", "dim"),
+    ])
+
+
+def strips_bond_view(result: dict, bond: str, window: str) -> html.Div:
+    """One bond against its strips through time, then every bond today and the STRIPS set aside."""
+    today, valued, aside = result["today"], result["valued"], result["set_aside"]
+    zero = [{"value": 0.0, "style": "solid", "color": DIM}]
+    labels = {c: bond_label(k, m) for c, k, m in today.select("cusip", "coupon", "maturity").iter_rows()}
+    one = valued.filter(pl.col("cusip") == bond)
+    since = window_start(valued["ts"].unique().sort(), window)
+    one = one if since is None else one.filter(pl.col("ts") >= since)
+    lines = {"vs C-STRIP curve": C2, "vs reconstitution": ORANGE, "corpus premium": DIM}
+    frame = today.select(pl.Series("bond", [labels[c] for c in today["cusip"]]), "cusip", "tenor", "otr", "years",
+                         "clean", "dirty", "recon_value", "recon_32", "recon_bp", "strip_value", "rich_32", "rich_bp",
+                         "corpus_bp", pl.col("recon_chg20").alias("chg"), pl.col("recon_z").alias("z"))
+    columns = ["bond", "cusip", "tenor", "years", "clean", "dirty", "recon_value", "recon_32", "recon_bp",
+               "strip_value", "rich_32", "rich_bp", "corpus_bp", "chg", "z"]
+    return html.Div([
+        _png_img(series_chart(one.select("ts", pl.col("rich_bp").alias("vs C-STRIP curve"),
+                                         pl.col("recon_bp").alias("vs reconstitution"),
+                                         pl.col("corpus_bp").alias("corpus premium")), list(lines),
+                              f"{labels.get(bond, bond)} against its strips · bp, rich +", hlines=zero,
+                              line_colors=lines, fig_height=3.6)),
+        table(_formatted(frame, ST_FORMATS), title="every bond today · rich + · 20d chg and z for vs recon · "
+              "bold = on-the-run", columns=columns, headers=ST_HEADERS, table_style=BASIS_TIGHT,
+              cell_style=lambda column, _v, row: {**({"textAlign": "left"} if column in ("bond", "cusip", "tenor") else {}),
+                                                  **({"fontWeight": "bold"} if row["otr"] else {})}),
+        table(aside.select("cusip", "kind", "maturity", "parent", "px", "yld", "implied_years").to_pandas(),
+              title=f"STRIPS set aside on {result['asof']}: stored maturity contradicted by price and yield",
+              float_fmt=",.3f", headers={"kind": "C/P", "maturity": "stored maturity", "parent": "parent (sec.strips)",
+                                         "implied_years": "years implied by price"})
+        if not aside.is_empty() else note("No STRIPS set aside.", "dim"),
+        note("Mid prices: STRIPS bid/ask, Fed fees and financing are not netted, so a few 32nds is inside the costs.",
+             "dim"),
+    ])
+
+
 def idio_tab() -> html.Div:
     return remember_controls(html.Div(style={"padding": "14px 24px"}, children=[
         folder_tabs("idio-tabs", "sf", style=SUB_FOLDER_TABS, children=[
@@ -2654,6 +2906,8 @@ def idio_tab() -> html.Div:
                     children=html.Div(cta_tab(), style={"paddingTop": 14})),
             dcc.Tab(label="Options gamma", value="gamma", style=SUB_TAB_STYLE, selected_style=SUB_TAB_SELECTED,
                     children=html.Div(gamma_tab(), style={"paddingTop": 14})),
+            dcc.Tab(label="STRIPS", value="st", style=SUB_TAB_STYLE, selected_style=SUB_TAB_SELECTED,
+                    children=html.Div(strips_tab(), style={"paddingTop": 14})),
         ]),
     ]), load_controls())
 
@@ -3225,7 +3479,7 @@ def register_callbacks(app) -> None:
         except Exception as exc:
             return note(f"Inflation carry failed: {type(exc).__name__}: {exc}", "bad"), no_update
 
-    for prefix in ("sf", "cta", "gm", "xm"):
+    for prefix in ("sf", "cta", "gm", "xm", "st"):
         @app.callback(Output(f"{prefix}-window", "data"),
                       *[Output(f"{prefix}-window-{key}", "style") for key in WINDOW_PRESETS],
                       *[Input(f"{prefix}-window-{key}", "n_clicks") for key in WINDOW_PRESETS],
@@ -3316,6 +3570,63 @@ def register_callbacks(app) -> None:
             return gamma_view(result, window), window
         except Exception as exc:
             return note(f"Options gamma failed: {type(exc).__name__}: {exc}", "bad"), no_update
+
+    for store, (choices, _default) in ST_CHOICES.items():
+        @app.callback(Output(store, "data"), *[Output(f"{store}-{key}", "style") for key in choices],
+                      *[Input(f"{store}-{key}", "n_clicks") for key in choices], prevent_initial_call=True)
+        def _st_choice(*clicks, store=store, choices=choices):
+            if not any(clicks):
+                return (no_update,) * (1 + len(choices))
+            picked = ctx.triggered_id.removeprefix(f"{store}-")
+            return (picked, *[btn_style(primary=(key == picked)) for key in choices])
+
+    @app.callback(Output("st-head", "children"), Output("st-loaded", "data"), Output("st-bond", "options"),
+                  Output("st-bond", "value"),
+                  Input("st-run", "n_clicks"), Input("bench-tabs", "value"), Input("idio-tabs", "value"),
+                  State("st-loaded", "data"), State("st-bond", "value"))
+    def _strips(_clicks, tab, idio_tab, loaded, bond):
+        # Loads when the STRIPS tab is first opened and on Update; each section then redraws from the cached study.
+        if tab != "idio" or idio_tab != "st" or (ctx.triggered_id != "st-run" and loaded):
+            return no_update, no_update, no_update, no_update
+        if ctx.triggered_id == "st-run":  # reload from the database
+            strips_study.cache_clear()
+        try:
+            result = strips_study()
+            today = result["today"]
+            bond = bond if bond in set(today["cusip"]) else st_default_bond(today)
+            return strips_head(result), uuid4().hex, strips_options(today), bond
+        except Exception as exc:
+            return note(f"STRIPS valuation failed: {type(exc).__name__}: {exc}", "bad"), no_update, no_update, no_update
+
+    @app.callback(Output("st-curve-out", "children"), Input("st-loaded", "data"), Input("st-view", "data"))
+    def _strips_curve(loaded, view):
+        if not loaded:
+            return no_update
+        try:
+            return strips_curve_view(strips_study(), view)
+        except Exception as exc:
+            return note(f"STRIPS curve failed: {type(exc).__name__}: {exc}", "bad")
+
+    @app.callback(Output("st-tenor-out", "children"), Input("st-loaded", "data"), Input("st-tenor", "data"),
+                  Input("st-measure", "data"), Input("st-horizon", "data"), Input("st-window", "data"))
+    def _strips_tenor(loaded, tenor, measure, horizon, window):
+        if not loaded:
+            return no_update
+        try:
+            return strips_tenor_view(strips_study(), tenor, measure, int(horizon),
+                                     window if window in WINDOW_PRESETS else IDIO_WINDOW)
+        except Exception as exc:
+            return note(f"STRIPS tenor view failed: {type(exc).__name__}: {exc}", "bad")
+
+    @app.callback(Output("st-bond-out", "children"), Input("st-loaded", "data"), Input("st-bond", "value"),
+                  Input("st-window", "data"))
+    def _strips_bond(loaded, bond, window):
+        if not loaded or not bond:
+            return no_update
+        try:
+            return strips_bond_view(strips_study(), bond, window if window in WINDOW_PRESETS else IDIO_WINDOW)
+        except Exception as exc:
+            return note(f"STRIPS bond view failed: {type(exc).__name__}: {exc}", "bad")
 
     @app.callback(Output("tp-window", "data"), *[Output(f"tp-window-{key}", "style") for key in WINDOW_PRESETS],
                   *[Input(f"tp-window-{key}", "n_clicks") for key in WINDOW_PRESETS], prevent_initial_call=True)

@@ -3,6 +3,8 @@
 #   Main monitor:  Zed (left two-thirds) | tmux "views" (top right) / tmux "jd5tothesupie" (bottom right)
 #   Right monitor: tmux "dat" (top half) / Spotify (bottom half), Chrome on top of Spotify
 # Each tmux session is created (2s10s activated) if missing, otherwise just attached.
+# Windows that are already open (terminals from an earlier run, Zed, Spotify, a Chrome on the right monitor)
+# are reused and rearranged rather than opened again.
 
 $ErrorActionPreference = 'Stop'
 $Dir = $PSScriptRoot
@@ -74,11 +76,16 @@ function Place([IntPtr]$h, [int]$x, [int]$y, [int]$w, [int]$ht) {
     [Win]::SetWindowPos($h, [IntPtr]::Zero, $x - $dl, $y - $dt, $w + $dl + $dr, $ht + $dt + $db, $flags) | Out-Null
 }
 
+# Reuse the terminal an earlier run opened for $command (its Alacritty command line ends with it), else open one
 function Start-Term([string]$command) {
-    $argList = @('--working-directory', $Dir)
-    if ($command) { $argList += @('-e', 'pwsh.exe', '-NoLogo', '-NoExit', '-Command', $command) }
-    $p = Start-Process $Alacritty -ArgumentList $argList -PassThru
-    $termId = $p.Id
+    $termId = Get-CimInstance Win32_Process -Filter "Name='alacritty.exe'" |
+        Where-Object { "$($_.CommandLine)".EndsWith("-Command $command") } |
+        Select-Object -First 1 -ExpandProperty ProcessId
+    if (-not $termId) {
+        $argList = @('--working-directory', $Dir)
+        if ($command) { $argList += @('-e', 'pwsh.exe', '-NoLogo', '-NoExit', '-Command', $command) }
+        $termId = (Start-Process $Alacritty -ArgumentList $argList -PassThru).Id
+    }
     # Alacritty briefly shows an untitled placeholder window at startup; wait for the real (titled) one
     Wait-Window { Get-Process -Id $termId -ErrorAction SilentlyContinue | Where-Object MainWindowTitle }.GetNewClosure()
 }
@@ -95,20 +102,33 @@ function Stop-Port([int]$port) {
     }
 }
 
-# Create a detached tmux session (if missing) whose shell activates 2s10s, then runs $command.
+# Startup command for a tmux shell: activate 2s10s, then run $command.
+# Base64-encoded because psmux splits a command on ';' and drops quoted strings.
+function Encode-Startup([string]$command) {
+    [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("mamba activate 2s10s; $command"))
+}
+
+# Create a detached tmux session (if missing) whose shell runs $command.
 # psmux can't give several terminals independent views of one session, so each terminal gets its own session.
-# The startup command is base64-encoded because psmux splits a command on ';' and drops quoted strings.
 function Ensure-Session([string]$name, [string]$window, [string]$command = '') {
     tmux has-session -t $name 2>$null
     if ($LASTEXITCODE -eq 0) { return }
-    $b64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("mamba activate 2s10s; $command"))
-    tmux new-session -d -s $name -n $window -c $Dir pwsh -NoLogo -NoExit -EncodedCommand $b64
+    tmux new-session -d -s $name -n $window -c $Dir pwsh -NoLogo -NoExit -EncodedCommand (Encode-Startup $command)
 }
 
-# tmux sessions: "views" runs the dashboard (clear its port first), the other two are plain 2s10s shells
+# Add a window running an app on $port to a session, unless that window or the app is already up
+function Ensure-Window([string]$session, [string]$window, [int]$port, [string]$command) {
+    if ($window -in (tmux list-windows -t $session -F '#{window_name}')) { return }
+    if (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) { return }
+    tmux new-window -d -t "${session}:" -n $window -c $Dir pwsh -NoLogo -NoExit -EncodedCommand (Encode-Startup $command)
+}
+
+# tmux sessions: "views" runs the three apps (clear their ports first), the other two are plain 2s10s shells
 tmux has-session -t views 2>$null
-if ($LASTEXITCODE -ne 0) { Stop-Port 8052 }
+if ($LASTEXITCODE -ne 0) { 8052, 8053, 8054 | ForEach-Object { Stop-Port $_ } }
 Ensure-Session views signal 'python -m dashboard.app --host raptor --reload'
+Ensure-Window views research 8053 'python -m research.app --host raptor --port 8053 --reload'
+Ensure-Window views oven 8054 'python -m oven --host raptor --port 8054 --reload'
 Ensure-Session jd5tothesupie jd5tothesupie
 Ensure-Session dat dat
 
@@ -129,16 +149,20 @@ if (-not (Get-Process Spotify -ErrorAction SilentlyContinue | Where-Object MainW
 }
 $spot = Wait-Window { Get-Process Spotify -ErrorAction SilentlyContinue | Where-Object MainWindowTitle } 60
 
-# Chrome: open a new window and pick it out from any Chrome windows that already existed
+# Chrome: reuse a window already on the right monitor, otherwise open a new one and pick it out from the existing ones
 function Get-ChromeWindows { [Win]::WindowsOf([int[]]@(Get-Process chrome -ErrorAction SilentlyContinue | ForEach-Object Id)) }
 $chromeBefore = @(Get-ChromeWindows)
-Start-Process $Chrome -ArgumentList '--new-window', '--profile-directory=Default'   # a profile skips the picker
-$deadline = (Get-Date).AddSeconds(30)
-do {
-    Start-Sleep -Milliseconds 200
-    $chromeWin = Get-ChromeWindows | Where-Object { $_ -notin $chromeBefore } | Select-Object -First 1
-} until ($chromeWin -or (Get-Date) -gt $deadline)
-if (-not $chromeWin) { throw 'Chrome window did not appear in 30 s' }
+$chromeWin = $chromeBefore | Where-Object { [System.Windows.Forms.Screen]::FromHandle($_).DeviceName -eq $screens[-1].DeviceName } |
+    Select-Object -First 1
+if (-not $chromeWin) {
+    Start-Process $Chrome -ArgumentList '--new-window', '--profile-directory=Default'   # a profile skips the picker
+    $deadline = (Get-Date).AddSeconds(30)
+    do {
+        Start-Sleep -Milliseconds 200
+        $chromeWin = Get-ChromeWindows | Where-Object { $_ -notin $chromeBefore } | Select-Object -First 1
+    } until ($chromeWin -or (Get-Date) -gt $deadline)
+    if (-not $chromeWin) { throw 'Chrome window did not appear in 30 s' }
+}
 
 # Left monitor: halves side by side
 $half = [int]($L.Width / 2)

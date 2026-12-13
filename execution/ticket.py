@@ -35,13 +35,14 @@ def yield_legs(target: str, side: int, hedge: str | None = None, beta: float = 0
 
 
 def futures_dv01() -> dict[str, dict]:
-    """Per root: its contract and that contract's DV01 in dollars, each deliverable's
-    DV01 / conversion factor weighted by its probability of being cheapest to deliver
+    """Per root: the active contract -- the one that traded the most the day before, the
+    one a desk is in and IBKR streams -- and its DV01 in dollars, each deliverable's DV01 /
+    conversion factor weighted by its probability of being cheapest to deliver
     (research.basis_basket). A root whose basket cannot be priced is left out."""
     out = {}
     for root in ROOTS.values():
         try:
-            basket = basis_basket.study(root)
+            basket = basis_basket.study(root, volume_roll=True)
         except Exception:
             continue
         out[root] = dict(contract=basket["contract"], asof=basket["asof"], dv01=basket["blend_dv01"])

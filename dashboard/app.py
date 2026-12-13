@@ -63,6 +63,7 @@ from dashboard.registry import LiveRegistry
 from dashboard.sheet import grid_table as _grid_table, heading as _heading, kv as _kv, kv_range as _range, usd as _usd
 from stats import CONF_SHRINK
 from research.app import _diverging, note, pnl_heatmap, regression_scatter, table
+from utils.formatting import EASTERN
 from utils.viz import table_div
 from utils.research_app import (
     BORDER, C0, C1, DIM, FOLDER_TAB, FOLDER_TAB_SELECTED, ORANGE, TEXT, folder_tabs, make_app, run,
@@ -208,12 +209,13 @@ def _position_label(state: dict, open_entry: dict | None) -> str:
     return state["fired"].upper() if state.get("fired") in ("long", "short") else "FLAT"
 
 
-LOCAL_TZ = dt.datetime.now().astimezone().tzinfo
+LOCAL_TZ = EASTERN
 
 
 def _local(when) -> pd.Timestamp:
-    """Any timestamp as local wall-clock. The ledger stores UTC and file
-    mtimes are naive local; the desk reads both in local time."""
+    """Any timestamp as US Eastern wall-clock. The ledger stores UTC and file
+    mtimes are naive machine time (Eastern on the desk's machines); the desk
+    reads both in Eastern."""
     when = pd.Timestamp(when)
     return when.tz_convert(LOCAL_TZ) if when.tzinfo else when.tz_localize(LOCAL_TZ)
 

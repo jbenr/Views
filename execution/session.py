@@ -18,9 +18,11 @@ import time
 from pathlib import Path
 
 from execution.ibkr import IBKRConfig
+from utils.formatting import EASTERN
 from utils.helpers import env_value
 from execution.journal import TradeJournal
 from execution.legging import hedge_due, hedge_price
+from execution.package import executable, leg_limits
 from execution.portfolio import collect, connect, new_ib
 from execution.quotes import (FUTURES, SPREADS, listed_spreads, quote_row, spread_contract, spread_ratio,
                               spread_row, subscribe)
@@ -36,6 +38,8 @@ PAPER_PORTS = (4002, 7497)  # IB Gateway and TWS paper trading: the only ports o
 LIVE_PORT = 4001  # IB Gateway live: always connected read-only
 SPREAD_BOOK_WAIT = 1.0  # seconds a spread snapshot may take before the ticket opens without it
 ACCEPT_WAIT = 5.0  # seconds IBKR may take to take or refuse a first order before the rest are held
+PACKAGE_POLL = 0.25  # seconds between looks at a working package's CIX
+PACKAGE_UNTIL_ET = 17  # a package works until 5pm Eastern, when CBOT's day ends
 PENDING = ("PendingSubmit", "ApiPending", "")  # IBKR has not answered yet
 ACCEPTED = ("PreSubmitted", "Submitted", "Filled")  # working or done at the exchange
 DONE = ("Filled", "Cancelled", "ApiCancelled", "Inactive")  # an order that will fill no further
@@ -189,6 +193,7 @@ class Session:
         self._factory = factory
         self._ib = self._loop = self._task = self._port = None
         self._tickers, self._spreads, self._listings, self.quote_note = {}, {}, {}, ""
+        self._packages = {}  # key -> plan, for the packages being worked on this connection
         self._lock = threading.Lock()
 
     def status(self):
@@ -244,6 +249,12 @@ class Session:
             if self._task:
                 self._task.cancel()
                 self._run(self._close()).result(10)
+
+    def close_gateway(self):
+        """Drop the connection and close IB Gateway, which ends its IBKR login on this machine."""
+        self.disconnect()
+        stop_gateway()
+        self._set("disconnected", "IB Gateway closed.")
 
     def refresh(self):
         """Save a fresh snapshot of the account to the journal."""
@@ -437,7 +448,7 @@ class Session:
                         message=said.get(order_id) or (trade.log[-1].message if trade.log else ""))
         waiting = dict(order_id=None, filled=0.0)
         if trade.orderStatus.status not in ACCEPTED:
-            return [lead_row] + [dict(hedge, **waiting, role="hedge", contract=contracts[hedge["root"]][0].localSymbol,
+            return [lead_row] + [dict(hedge, **waiting, role="leg", contract=contracts[hedge["root"]][0].localSymbol,
                                       limit=hedge["cap"], status="Not sent",
                                       message=f"held back: the lead {lead_row['contract']} was not accepted")
                                  for hedge in hedges]
@@ -447,7 +458,7 @@ class Session:
                     hedges=[dict(hedge, contract=contracts[hedge["root"]][0].localSymbol, sent=0) for hedge in hedges])
         TradeJournal().save_plan(plan["key"], plan)
         self._watch(trade, plan)
-        return [lead_row] + [dict(hedge, **waiting, role="hedge", contract=h["contract"], limit=hedge["cap"],
+        return [lead_row] + [dict(hedge, **waiting, role="leg", contract=h["contract"], limit=hedge["cap"],
                                   status="Waiting for lead", message="sent in proportion as the lead fills")
                              for hedge, h in zip(hedges, plan["hedges"])]
 
@@ -482,12 +493,12 @@ class Session:
             trade = self._ib.placeOrder(contract, LimitOrder(hedge["action"], due, price, orderRef=plan["order_ref"],
                                                              account=plan["account"], tif="DAY"))
             hedge["sent"] += due
-            rows.append(dict(root=hedge["root"], action=hedge["action"], quantity=due, limit=price, role="hedge",
+            rows.append(dict(root=hedge["root"], action=hedge["action"], quantity=due, limit=price, role="leg",
                              sent=sent, bid=bid, ask=ask, bid_size=_seen(ticker.bidSize),
                              ask_size=_seen(ticker.askSize), last=_seen(ticker.last), account=plan["account"],
                              contract=contract.localSymbol, order_id=trade.order.orderId,
                              status=trade.orderStatus.status, filled=0.0,
-                             message=f"hedge for lead fill {lead_filled:g}/{plan['lead']['quantity']}"))
+                             message=f"leg for lead fill {lead_filled:g}/{plan['lead']['quantity']}"))
         plan["done"] = done or lead_filled >= plan["lead"]["quantity"]
         if rows or plan["done"]:
             journal = TradeJournal()
@@ -516,6 +527,117 @@ class Session:
     def plans(self):
         """Contingent plans still waiting on their lead, for this account."""
         return [p for p in TradeJournal().records("legging") if not p["done"] and p["account"] == self.account]
+
+    def submit_package(self, legs, limit_bp, dv01, order_ref, intent_id, signal_id):
+        """Work a package against its CIX (execution.package): each leg dict(root, contract,
+        action, quantity, signed, close, multiplier, tick). The dashboard watches the streamed
+        quotes and, the moment the executable CIX is at or inside limit_bp, sends every leg at
+        once as a day limit tagged order_ref, journaled under intent_id. It works until then,
+        a cancel, or 5pm Eastern. Returns the plan."""
+        if not self.can_trade():
+            raise PermissionError("Orders are only sent to a connected paper account.")
+        contracts = self._futures()
+        for leg in legs:
+            if leg["root"] not in contracts or contracts[leg["root"]][0].localSymbol[-2:] != leg["contract"][-2:]:
+                raise ValueError(f"{leg['contract']}: IBKR is not streaming that month, and orders go on the "
+                                 "streamed one.")
+            if leg.get("close") is None:
+                raise ValueError(f"{leg['contract']}: no close on the model's day, so no CIX to work against.")
+            self._check(dict(leg, limit=round(leg["close"] / leg["tick"]) * leg["tick"]), contracts)  # side and size
+        now = dt.datetime.now(dt.timezone.utc)
+        until = now.astimezone(EASTERN).replace(hour=PACKAGE_UNTIL_ET, minute=0, second=0, microsecond=0)
+        if until <= now:
+            until += dt.timedelta(days=1)
+        plan = dict(key=f"{order_ref}:package", order_ref=order_ref, intent_id=intent_id, signal_id=signal_id,
+                    account=self.account, legs=legs, limit_bp=float(limit_bp), dv01=abs(float(dv01)),
+                    status="working", since=_now(), until=until.astimezone(dt.timezone.utc).isoformat(), cix=None)
+        TradeJournal().save_package(plan["key"], plan)
+        self._run(self._start_package(plan)).result(10)
+        return plan
+
+    async def _start_package(self, plan):
+        self._packages[plan["key"]] = plan
+        asyncio.ensure_future(self._work(plan))
+
+    def cancel_package(self, key):
+        """Stop working a package that has not gone; True when it was still working."""
+        plan = self._packages.get(key) or next((p for p in TradeJournal().records("package") if p["key"] == key),
+                                               None)
+        if plan is None or plan["status"] != "working":
+            return False
+        plan["status"] = "cancelled"
+        TradeJournal().save_package(plan["key"], plan)
+        return True
+
+    def packages(self):
+        """Every package of this account, newest first, each with its CIX now while it works here."""
+        live = self._packages
+        return [dict(p, cix=live[p["key"]]["cix"]) if p["key"] in live else p
+                for p in TradeJournal().records("package") if p["account"] == self.account]
+
+    def _priced(self, plan):
+        """The plan's legs with each streamed contract's bid and ask now."""
+        tickers = {FUTURES[symbol][0]: t for symbol, t in self._tickers.items()}
+        return [dict(leg, bid=_seen(tickers[leg["root"]].bid) if leg["root"] in tickers else None,
+                     ask=_seen(tickers[leg["root"]].ask) if leg["root"] in tickers else None) for leg in plan["legs"]]
+
+    async def _work(self, plan):
+        """Watch the package's CIX; send every leg the moment it is inside the limit."""
+        until = dt.datetime.fromisoformat(plan["until"])
+        while plan["status"] == "working" and self._ib is not None:
+            if dt.datetime.now(dt.timezone.utc) >= until:
+                plan["status"] = "expired"
+                TradeJournal().save_package(plan["key"], plan)
+                break
+            legs = self._priced(plan)
+            plan["cix"] = executable(legs, plan["dv01"])
+            prices = leg_limits(legs, plan["limit_bp"], plan["dv01"])
+            if prices is not None:
+                await self._send_package(plan, legs, prices)
+                break
+            await asyncio.sleep(PACKAGE_POLL)
+        self._packages.pop(plan["key"], None)
+
+    async def _send_package(self, plan, legs, prices):
+        """Every leg at once, at the prices leg_limits gave; journal the orders and the plan."""
+        from ib_async import LimitOrder
+        contracts = self._futures()
+        said = {}
+        heard = lambda order_id, code, message, _contract: said.__setitem__(order_id, f"{code} {message}")  # noqa: E731
+        self._ib.errorEvent += heard
+        try:
+            sent = _now()
+            placed = [(leg, price, self._ib.placeOrder(contracts[leg["root"]][0], LimitOrder(
+                leg["action"], int(leg["quantity"]), float(price), orderRef=plan["order_ref"], account=plan["account"],
+                tif="DAY"))) for leg, price in zip(legs, prices)]
+            deadline = asyncio.get_running_loop().time() + ACCEPT_WAIT
+            while (any(trade.orderStatus.status in PENDING for *_, trade in placed)
+                   and asyncio.get_running_loop().time() < deadline):
+                await asyncio.sleep(0.05)
+        finally:
+            self._ib.errorEvent -= heard
+        rows = [dict(root=leg["root"], action=leg["action"], quantity=int(leg["quantity"]), limit=price, role="leg",
+                     sent=sent, bid=leg["bid"], ask=leg["ask"], account=plan["account"],
+                     contract=trade.contract.localSymbol, order_id=trade.order.orderId,
+                     status=trade.orderStatus.status, filled=float(trade.orderStatus.filled),
+                     message=said.get(trade.order.orderId) or f"package at CIX {plan['cix']:+.2f}bp")
+                for leg, price, trade in placed]
+        plan.update(status="sent", sent=sent, sent_cix=plan["cix"])
+        journal = TradeJournal()
+        journal.save_orders(plan["intent_id"], plan["signal_id"], rows)
+        journal.save_package(plan["key"], plan)
+        await asyncio.sleep(2)  # the fills, for the snapshot
+        try:
+            await self._refresh()
+        except Exception:
+            pass  # the orders are in; the next refresh catches up
+
+    def _resume_packages(self):
+        """After a (re)connect: work again each package of this account still working."""
+        for plan in TradeJournal().records("package"):
+            if plan["status"] == "working" and plan["account"] == self.account and plan["key"] not in self._packages:
+                self._packages[plan["key"]] = plan
+                asyncio.ensure_future(self._work(plan))
 
     def set_spreads(self, names):
         """Stream exactly these exchange-listed spreads: subscribe to the new, drop the rest."""
@@ -597,9 +719,10 @@ class Session:
         except Exception as exc:
             self.quote_note = f"futures quotes unavailable ({type(exc).__name__}: {exc})"
         if self.can_trade():
-            try:  # hedges owed on lead fills that landed while we were away
-                await asyncio.sleep(1)  # a moment for the first quotes, which the hedges price off
+            try:  # legs owed on lead fills that landed while we were away, and packages still working
+                await asyncio.sleep(1)  # a moment for the first quotes, which the legs price off
                 self._resume()
+                self._resume_packages()
             except Exception as exc:
                 self.detail = f"contingent plans not resumed ({type(exc).__name__}: {exc}): check Open orders"
 

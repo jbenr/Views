@@ -419,6 +419,52 @@ def exit_status(state: dict, open_entry: dict | None) -> list[dict]:
     return rules
 
 
+def exit_plan(state: dict, live: dict | None) -> list[dict]:
+    """The exits an entry at today's reading would carry, with the rules the engine applies:
+    [{rule, exits_at}]. An oven signal's model freezes at entry, so each level is today's: the
+    residual recovering its target share, widening to its stop, the P&L stop, and the time
+    stop in days (a multiple of today's half-life, or the max hold). A book signal's are its
+    signal exit, time stop and stop loss."""
+    live, params = live or {}, state["params"]
+    rules = []
+    if hasattr(state["strategy"], "history"):  # oven
+        from backtest import engine as core
+
+        setup = state["strategy"].setup
+        resid, z, half_life = live.get("resid"), live.get("z"), live.get("half_life")
+        r0 = abs(float(resid)) if resid is not None and resid == resid else None
+        if setup["revert"] > 0:
+            at = f"resid {(1.0 - setup['revert']) * r0:.2f}bp (now {r0:.2f})" if r0 is not None else "—"
+            rules.append(dict(rule=f"revert {setup['revert']:.0%}", exits_at=at))
+        if setup["stop"] > 0:
+            sigma = abs(float(resid) / float(z)) if r0 is not None and z else None
+            at = f"resid {r0 + setup['stop'] * sigma:.2f}bp" if sigma else "—"
+            rules.append(dict(rule=f"stop {setup['stop']:g}σ wider", exits_at=at))
+        if setup.get("pnl_stop"):
+            rules.append(dict(rule="stop loss", exits_at=f"P&L {-setup['pnl_stop']:+.1f}bp"))
+        if half_life is not None and half_life == half_life:
+            bars, timeout = core.horizon(int(setup["max_hold"]), float(setup["hl_mult"]), float(half_life))
+            label = "time: half-life" if core.EXIT_REASONS[timeout] == "half_life" else "time: max hold"
+            rules.append(dict(rule=label, exits_at=f"day {bars}"))
+        return rules
+    units = "bps" if params["entry_signal"] == "residual" else "z"
+    style, param = params["exit_style"], float(params["exit_param"])
+    signal = _num((state.get("last") or {}).get("signal"))
+    if style == "band":
+        rules.append(dict(rule=f"band {param:g}{units}", exits_at=f"signal inside ±{param:g}{units}"))
+    elif style == "revert_frac":
+        at = f"signal {signal * (1.0 - param):+.2f}{units} (now {signal:+.2f})" if signal == signal else "—"
+        rules.append(dict(rule=f"revert {param:.0%}", exits_at=at))
+    else:
+        rules.append(dict(rule=f"{style} {param:g}", exits_at="—"))
+    time_stop = (state.get("last") or {}).get("time_stop")
+    if time_stop:
+        rules.append(dict(rule="time: half-life", exits_at=f"day {int(time_stop)}"))
+    if params.get("stop_loss_bps"):
+        rules.append(dict(rule="stop loss", exits_at=f"P&L {-float(params['stop_loss_bps']):+.1f}bp"))
+    return rules
+
+
 # entry-state features confidence reads, per kind of signal: trade-log column -> label.
 # Chosen for a reason, not mined: fast reversion, a big dislocation and a fit that
 # holds are what should make a fade pay.

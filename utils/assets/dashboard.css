@@ -269,10 +269,15 @@
 
 /* ---- Portfolio tab: one row per signal in a trade or calling for one, opened for its details ---- */
 .sd-trades {
-    /* marker, position, package, entry, at IBKR, P&L bp, P&L $, DV01, exp bp, days, next exit, signal */
-    --sd-columns: 18px 74px 160px 88px 64px 62px 68px 84px 60px 50px 150px 236px;
+    /* marker, signal, package, entry, IBKR, model bp, model $, DV01, exp bp, days, next exit, name */
+    --sd-columns: 18px 74px 160px 88px 76px 76px 68px 84px 60px 50px 150px 236px;
 }
 .sd-num { text-align: right; }
+/* what IBKR holds: marker, signal, contracts, opened, P&L $, DV01, model, exit rule, exit button */
+.sd-book { --sd-columns: 18px 236px 200px 124px 84px 84px 190px 190px 64px; }
+/* round trips: marker, signal, opened, closed, status, put on, P&L $, exp $ */
+.sd-lifecycle { --sd-columns: 18px 236px 124px 124px 190px 200px 84px 76px; }
+.sd-nav-chart { display: block; width: 100%; max-width: 760px; margin: 8px 0 4px; }
 .sd-row-total {
     display: grid;
     grid-template-columns: var(--sd-columns);

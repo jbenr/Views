@@ -53,5 +53,5 @@ def thin_hedges(legs: list[dict], lead: int) -> list[str]:
         size = far_size(leg)
         if i != lead and size is not None and leg["quantity"] > size:
             side = "ask" if leg["action"] == "BUY" else "bid"
-            out.append(f"{leg['contract']}: {leg['quantity']:,} to hedge vs {size:,.0f} at the {side}")
+            out.append(f"{leg['contract']}: {leg['quantity']:,} to fill vs {size:,.0f} at the {side}")
     return out

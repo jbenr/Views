@@ -7,6 +7,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from utils.formatting import et
+
 
 class TradeJournal:
     def __init__(self, path=None):
@@ -39,18 +41,31 @@ class TradeJournal:
             db.execute("INSERT OR REPLACE INTO records VALUES (?, 'legging', ?, ?)",
                        (key, dt.datetime.now(dt.timezone.utc).isoformat(), json.dumps(payload, allow_nan=False)))
 
+    def save_package(self, key, plan):
+        """A package worked against its CIX (execution.package), rewritten in place as it goes."""
+        payload = {k: v for k, v in plan.items() if k not in ("id", "created")}
+        with self._connect() as db:
+            db.execute("INSERT OR REPLACE INTO records VALUES (?, 'package', ?, ?)",
+                       (key, dt.datetime.now(dt.timezone.utc).isoformat(), json.dumps(payload, allow_nan=False)))
+
     def records(self, kind):
         with self._connect() as db:
             return [dict(id=r[0], created=r[1], **json.loads(r[2])) for r in db.execute(
                 "SELECT id, created, payload FROM records WHERE kind=? ORDER BY created DESC", (kind,))]
 
-    def flag(self, signal_id, module, signal_run=None):
+    def flag(self, signal_id, module, signal_run=None, action="enter", reading=None):
+        """A ticket for a signal: to enter its trade or to exit it, with the model's reading
+        when it was raised. Its order_ref tags every order the ticket sends."""
         if not signal_id or not module:
             raise ValueError("A promoted signal and strategy module are required.")
-        # One pending review per signal/run, even across duplicate browser clicks.
-        key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"views:{signal_id}:{signal_run}"))
-        return self._save("intent", dict(signal_id=signal_id, module=module,
-                          signal_run=signal_run, status="pending_review", order_ref=f"views:{key}"), key)
+        if action not in ("enter", "exit"):
+            raise ValueError(f"action is enter or exit, not {action!r}")
+        # One ticket per signal/run and action, even across duplicate browser clicks.
+        name = f"views:{signal_id}:{signal_run}" + (":exit" if action == "exit" else "")
+        key = str(uuid.uuid5(uuid.NAMESPACE_URL, name))
+        return self._save("intent", dict(signal_id=signal_id, module=module, signal_run=signal_run,
+                                         status="pending_review", order_ref=f"views:{key}", action=action,
+                                         reading=reading), key)
 
     def save_orders(self, intent_id, signal_id, orders):
         """What was sent to the broker for a flagged signal: one record per submission."""
@@ -66,6 +81,25 @@ class TradeJournal:
 
     def saved_fills(self, account):
         return [r for r in self.records("fill") if r["account"] == account]
+
+    def nav_history(self, account):
+        """The account's net liquidation at the last snapshot of each US Eastern day, oldest
+        first: [(date text, value)]."""
+        days = {}
+        with self._connect() as db:
+            rows = db.execute("SELECT payload FROM records WHERE kind='snapshot' ORDER BY created").fetchall()
+        for (payload,) in rows:
+            snapshot = json.loads(payload)
+            if snapshot.get("account") != account:
+                continue
+            for row in snapshot.get("balances", []):
+                if row.get("tag") == "NetLiquidation":
+                    try:
+                        days[et(snapshot["as_of"], "%Y-%m-%d")] = float(row["value"])
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                    break
+        return sorted(days.items())
 
     def latest_snapshot(self):
         with self._connect() as db:

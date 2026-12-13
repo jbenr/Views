@@ -1,14 +1,18 @@
 """The IBKR account at the top of the Portfolio tab: the connection, and the account's value
-with its margin folded beneath. What it holds is under POSITIONS, by signal, and its orders
-and fills under ORDERS (dashboard.trades)."""
+-- its NAV now, today and since the first snapshot, and day by day -- with its margin folded
+beneath. What it holds is under POSITIONS, by signal, and its orders and fills under ORDERS
+(dashboard.trades)."""
 import time
 from decimal import Decimal, InvalidOperation
 
 import pandas as pd
+import polars as pl
 from dash import Input, Output, State, ctx, dcc, html, no_update
 
-from dashboard.sheet import grid_table, heading
+from dashboard.charts import chart_image, dual_theme_charts, series_chart
+from dashboard.sheet import grid_table, heading, usd
 from execution.journal import TradeJournal
+from utils.formatting import et
 from execution.portfolio import fetch_snapshot
 from execution.session import BUSY, Session
 from utils.research_app import shimmer_loader
@@ -16,8 +20,8 @@ from utils.research_app import shimmer_loader
 SESSION = Session()  # the dashboard's one broker connection; it dies with the server process
 
 
-ACCOUNT_HEADERS = {"account": "Account", "as_of": "Snapshot (UTC)", "aum": "AUM (net liquidation)",
-                   "pnl": "Unrealized P&L"}
+ACCOUNT_HEADERS = {"account": "Account", "as_of": "Snapshot (ET)", "nav": "NAV (net liquidation)",
+                   "today": "Today", "since": "Since start", "pnl": "Unrealized P&L", "margin": "Margin / NAV"}
 MARGIN_HEADERS = {"basis": "", "initial": "Initial margin", "maintenance": "Maintenance margin"}
 # each margin row's IBKR tags: initial, maintenance
 MARGIN_ROWS = {"now": ("InitMarginReq", "MaintMarginReq"),
@@ -57,16 +61,57 @@ def _unrealized(positions):
     return text, sum(totals.values()) if len(totals) == 1 else None
 
 
+def _number(balances, tag):
+    """One balance as a number (the first currency IBKR gives), None when missing."""
+    for row in balances:
+        if row.get("tag") == tag:
+            try:
+                return float(row["value"])
+            except (KeyError, TypeError, ValueError):
+                return None
+    return None
+
+
+def _nav_moves(history, as_of):
+    """NAV's change since the prior day's last snapshot and since the account's first one,
+    from nav_history; and the first snapshot's day. Nones without the history to say."""
+    if not history:
+        return None, None, None
+    now = history[-1][1]
+    before = [value for day, value in history if day < et(as_of, "%Y-%m-%d")]
+    return (now - before[-1] if before else None), now - history[0][1], history[0][0]
+
+
+@dual_theme_charts
+def _nav_chart(history):
+    """NAV by day, from the last snapshot of each; nothing until there are two days."""
+    if len(history) < 2:
+        return None
+    frame = pl.DataFrame({"ts": [pd.Timestamp(day) for day, _ in history],
+                          "NAV ($000)": [value / 1000 for _, value in history]})
+    return chart_image(series_chart(frame, ["NAV ($000)"], "net liquidation · last snapshot each day",
+                                    yaxis_title="$000", fig_height=2.6), className="sd-nav-chart", alt="NAV by day")
+
+
 def _summary():
-    """The account at the top of the page: who, as of when, what it is worth and has made on
-    what it holds, then its margin, folded."""
-    snapshot = TradeJournal().latest_snapshot()
+    """The account at the top of the page: who, as of when, its NAV and how it has moved,
+    what it has made on what it holds and the margin that uses, then NAV by day and the
+    margin in full, folded."""
+    journal = TradeJournal()
+    snapshot = journal.latest_snapshot()
     if not snapshot:
         return [html.Div("No broker snapshot yet. Connect IBKR for the account's value.", className="sd-note")]
     balances = snapshot.get("balances", [])
     pnl_text, pnl = _unrealized(snapshot.get("positions", []))
-    account = pd.DataFrame([dict(account=snapshot["account"], as_of=str(snapshot["as_of"])[:19].replace("T", " "),
-                                 aum=_account_value(balances, "NetLiquidation"), pnl=pnl_text)])
+    history = journal.nav_history(snapshot["account"])
+    today, since, first = _nav_moves(history, snapshot["as_of"])
+    nav, margin_used = _number(balances, "NetLiquidation"), _number(balances, "InitMarginReq")
+    account = pd.DataFrame([dict(account=snapshot["account"], as_of=et(snapshot["as_of"], "%Y-%m-%d %H:%M:%S"),
+                                 nav=_account_value(balances, "NetLiquidation"), today=usd(today), since=usd(since),
+                                 pnl=pnl_text,
+                                 margin=f"{margin_used / nav:.1%}" if nav and margin_used is not None else "—")])
+    headers = dict(ACCOUNT_HEADERS, since=f"Since {first}" if first else "Since start")
+    moves = {"today": today, "since": since}
     margin = pd.DataFrame([dict(basis=basis, initial=_account_value(balances, initial),
                                 maintenance=_account_value(balances, maintenance))
                            for basis, (initial, maintenance) in MARGIN_ROWS.items()])
@@ -74,6 +119,8 @@ def _summary():
     def account_style(column, _value, _row):
         if column == "pnl" and pnl:
             return {"color": GAIN if pnl > 0 else LOSS, "fontWeight": "bold"}
+        if moves.get(column):
+            return {"color": GAIN if moves[column] > 0 else LOSS, "fontWeight": "bold"}
         return {"textAlign": "left"} if column in ("account", "as_of") else None
 
     def margin_style(column, _value, _row):
@@ -82,7 +129,8 @@ def _summary():
     return [
         *[html.Div(w, role="status", className="sd-note", style={"color": "#D35400"})
           for w in snapshot.get("warnings", [])],
-        grid_table(account, columns=list(ACCOUNT_HEADERS), headers=ACCOUNT_HEADERS, cell_style=account_style),
+        grid_table(account, columns=list(headers), headers=headers, cell_style=account_style),
+        *([chart] if (chart := _nav_chart(history)) is not None else []),
         html.Details([
             html.Summary("MARGIN"),
             html.Div([
@@ -120,6 +168,10 @@ def layout(controls=()):
         html.Div(className="sd-bar sd-account-bar", children=[
             html.Button(label, id="ibkr-connect", className="ref-btn sd-btn"),
             html.Button("Refresh IBKR", id="ibkr-refresh", className="ref-btn sd-btn"),
+            dcc.ConfirmDialogProvider(
+                html.Button("Close Gateway", className="ref-btn sd-btn"), id="ibkr-close-gateway",
+                message="Close IB Gateway on the dashboard machine? It logs out of IBKR; "
+                        "Connect IBKR starts it again."),
             html.Div(text, id="ibkr-status", role="status", className="sd-note"),
             html.Div(id="ibkr-message", role="status", className="sd-note"),
             *controls,
@@ -140,10 +192,15 @@ def layout(controls=()):
 def register_callbacks(app):
     @app.callback(Output("ibkr-connect", "children"), Output("ibkr-status", "children"),
                   Output("ibkr-poll", "disabled"), Output("ibkr-drawn", "data"),
-                  Input("ibkr-connect", "n_clicks"), Input("ibkr-poll", "n_intervals"),
-                  State("ibkr-drawn", "data"), prevent_initial_call=True)
-    def connection(_connect, _tick, drawn):
-        if ctx.triggered_id == "ibkr-connect":
+                  Input("ibkr-connect", "n_clicks"), Input("ibkr-close-gateway", "submit_n_clicks"),
+                  Input("ibkr-poll", "n_intervals"), State("ibkr-drawn", "data"), prevent_initial_call=True)
+    def connection(_connect, _close, _tick, drawn):
+        if ctx.triggered_id == "ibkr-close-gateway":
+            try:
+                SESSION.close_gateway()
+            except RuntimeError as exc:
+                return "Connect IBKR", html.Span(str(exc), style={"color": LOSS}), True, no_update
+        elif ctx.triggered_id == "ibkr-connect":
             if SESSION.state == "connected" or SESSION.state in BUSY:
                 SESSION.disconnect()
             else:

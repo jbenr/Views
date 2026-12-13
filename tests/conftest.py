@@ -1,6 +1,17 @@
-"""Keep tests away from the user's real research settings and job records."""
+"""Keep tests away from the user's real research settings, job records and store."""
+
+import os
+import tempfile
 
 import pytest
+
+
+def pytest_configure(config):
+    # The store holds the trade journal, the registry and the ledger. A test that sets
+    # VIEWS_STORE_DIR gets it back at teardown, but a background thread it started (the
+    # IBKR session's event loop) can still write after that: without this, into the real
+    # store. Every test run gets its own empty one.
+    os.environ["VIEWS_STORE_DIR"] = tempfile.mkdtemp(prefix="views-test-store-")
 
 
 @pytest.fixture(autouse=True)

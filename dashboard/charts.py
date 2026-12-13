@@ -757,6 +757,34 @@ def xy_chart(x: list[float], lines: dict[str, list[float]], title: str, xaxis_ti
 
 
 @_one_at_a_time
+def scatter_chart(series: dict[str, tuple[list[float], list[float]]], title: str, xaxis_title: str,
+                  yaxis_title: str, labels: list[tuple[float, float, str]] | None = None,
+                  colors: dict | None = None, zero: bool = True) -> str:
+    """Points against a numeric x (not time), one colour per series, a zero line, and optional labelled points.
+
+    ``series`` maps a name to its (xs, ys); ``labels`` are (x, y, text) annotations; ``zero=False`` drops the
+    zero line for levels that sit far from it. A legend only for two or more series.
+    """
+    viz = _PngViz()
+    fig, ax = plt.subplots(figsize=(12, 4.4))
+    fig.patch.set_facecolor("white")
+    palette = [ORANGE, C2, "#333", DIM]
+    for i, (name, (xs, ys)) in enumerate(series.items()):
+        ax.scatter(xs, ys, s=22, color=(colors or {}).get(name, palette[i % len(palette)]), linewidths=0,
+                   label=name, zorder=3)
+    if zero:
+        ax.axhline(0.0, color=DIM, linewidth=0.9)
+    for x, y, text in labels or []:
+        ax.annotate(text, (x, y), textcoords="offset points", xytext=(4, 6), fontsize=8, color="#333")
+    viz._style_ax(ax, yaxis_title=yaxis_title, xaxis_title=xaxis_title)
+    ax.margins(x=0.02, y=0.08)  # _style_ax hugs the x edges for time series; points need room
+    if len(series) > 1:
+        ax.legend(loc="upper left", bbox_to_anchor=(0, -0.16), ncol=len(series), fontsize=9, frameon=False)
+    fig.suptitle(title.upper(), fontsize=viz.TITLE_SIZE, fontweight="bold", color="#333", x=0.02, ha="left", y=0.98)
+    return _png(fig)
+
+
+@_one_at_a_time
 def ladder_chart(strikes: list[float], up: dict[str, list[float]], down: dict[str, list[float]], title: str,
                  unit: str, vlines: dict[str, float] | None = None, width: float = 0.2) -> str:
     """Stacked bars by strike: ``up`` series above zero, ``down`` series drawn below it, labelled price markers."""

@@ -112,12 +112,18 @@ def curve_tenors(curve: str) -> tuple[int, int]:
     return int(short), int(long)
 
 
-def load_basket(root: str, deferred: bool = False) -> pl.DataFrame:
+def load_basket(root: str, deferred: bool = False, volume_roll: bool = False) -> pl.DataFrame:
     """The contract's deliverables on the latest day the whole basket is priced: the front
-    contract under utils.basis's roll rule, or with `deferred` the next one (generic 2)."""
+    contract under utils.basis's roll rule, with `deferred` the next one (generic 2), or with
+    `volume_roll` the one that traded more the day before -- the one a desk is in (Treasuries)."""
     start = (dt.date.today() - dt.timedelta(days=21)).isoformat()
-    pricer = global_basket_basis if root in GLOBAL_ROOTS else basket_basis
-    priced = pricer([root], start=start, deferred=deferred).drop_nulls(["implied_repo", "net_basis"])
+    if root in GLOBAL_ROOTS:
+        priced = global_basket_basis([root], start=start, deferred=deferred)
+    else:
+        priced = basket_basis([root], start=start, deferred=deferred, volume_roll=volume_roll)
+    priced = priced.drop_nulls(["implied_repo", "net_basis"])
+    if volume_roll:  # the contract the desk is in now, not one it has rolled out of with a fuller basket
+        priced = priced.filter(pl.col("contract") == priced.sort("ts")["contract"][-1])
     counts = priced.group_by("ts").len().sort("ts")
     asof = counts.filter(pl.col("len") == counts["len"].max())["ts"][-1]  # today's bond closes can be partial
     return priced.filter(pl.col("ts") == asof).sort("maturity")
@@ -380,9 +386,10 @@ def delivery_options(basket: pl.DataFrame, curve: str, moves: dict, odds: dict, 
         given_up=given_up)
 
 
-def study(root: str, curve: str | None = None, lookback: int = 252, deferred: bool = False) -> dict:
+def study(root: str, curve: str | None = None, lookback: int = 252, deferred: bool = False,
+          volume_roll: bool = False) -> dict:
     curve = curve or CURVES[root]
-    basket = with_when_issued(root, load_basket(root, deferred))
+    basket = with_when_issued(root, load_basket(root, deferred, volume_roll))
     first = basket.row(0, named=True)
     days = max(int(np.busday_count(first["ts"], first["delivery"])), 1)
     moves = curve_moves(curve, lookback, first["ts"], days, root=root)

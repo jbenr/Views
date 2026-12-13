@@ -1,4 +1,6 @@
+import datetime as dt
 import re
+from zoneinfo import ZoneInfo
 
 from tabulate import tabulate
 
@@ -93,3 +95,25 @@ def parse_tsy_price(text):
     except ValueError:
         return None
     return value if value == value else None
+
+
+EASTERN = ZoneInfo("America/New_York")  # every time the desk reads is US Eastern
+
+
+def eastern(value):
+    """A timestamp -- a datetime, or ISO text as stored ('2026-12-11 15:00:00+00:00') -- as
+    US Eastern time. Stored times are UTC: one with no zone is taken as UTC. None when
+    missing or unreadable."""
+    if value is None or value == "":
+        return None
+    try:
+        when = value if isinstance(value, dt.datetime) else dt.datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return (when if when.tzinfo else when.replace(tzinfo=dt.timezone.utc)).astimezone(EASTERN)
+
+
+def et(value, fmt="%Y-%m-%d %H:%M", missing="—"):
+    """A timestamp as Eastern wall-clock text in `fmt`; `missing` without one."""
+    when = eastern(value)
+    return missing if when is None else when.strftime(fmt)
