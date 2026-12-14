@@ -835,6 +835,36 @@ def residual_bars_chart(tenors: list[str], values: list[float], title: str, unit
 
 
 REGIME_COLOURS = (C2, "#BDBDBD", ORANGE)  # low side, middle, high side
+REGIME_LINES = (C2, DIM, ORANGE)  # the same, with a middle grey dark enough for a line
+
+
+@_one_at_a_time
+def regime_loadings_chart(tenors: list[str], everyday: list[float], by_state: dict[str, list[float]],
+                          states: list[str], title: str, unit: str) -> str:
+    """A factor's sensitivity along the curve: one line per regime state, and all days dashed.
+
+    Tenors are evenly spaced, so the front end is as readable as the long end.
+    ``states`` fixes each state's colour even when one of them has no line.
+    """
+    viz = _PngViz()
+    fig, ax = plt.subplots(figsize=(6.4, 4.2))
+    fig.patch.set_facecolor("white")
+    x = range(len(tenors))
+    ax.plot(x, everyday, color="#333", linewidth=1.4, linestyle="--", label="all days", zorder=3)
+    for state, colour in zip(states, REGIME_LINES):
+        if state in by_state:
+            ax.plot(x, by_state[state], color=colour, linewidth=2.0, marker="o", markersize=5, label=state, zorder=4)
+    low, high = ax.get_ylim()
+    if low < 0 < high:
+        ax.axhline(0.0, color="#333", linewidth=0.9)
+    viz._style_ax(ax, yaxis_title=unit)
+    ax.yaxis.set_major_formatter(StrMethodFormatter("{x:+.2f}"))  # one label width: charts side by side match in size
+    ax.set_xticks(list(x), tenors)
+    ax.margins(x=0.05, y=0.1)
+    ax.legend(loc="upper left", bbox_to_anchor=(0, -0.1), ncol=4, fontsize=8, frameon=False, columnspacing=1.2,
+              handlelength=1.6)
+    fig.suptitle(title.upper(), fontsize=viz.TITLE_SIZE, fontweight="bold", color="#333", x=0.02, ha="left", y=0.98)
+    return _png(fig)
 
 
 @_one_at_a_time

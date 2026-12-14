@@ -333,6 +333,43 @@ def explain(result: dict) -> pl.DataFrame:
     )
 
 
+def bootstrap_pca(
+    df: Union[pl.DataFrame, pd.DataFrame],
+    groups,
+    reference: np.ndarray,
+    draws: int = 400,
+    seed: int = 0,
+) -> dict:
+    """PCA refitted on resampled groups of rows: how far the loadings would move on a different history.
+
+    Whole groups (e.g. the episodes of a regime) are drawn with replacement,
+    so rows that belong together stay together and the spread across draws
+    reflects how many independent groups there are, not how many rows.
+    ``reference`` holds the k x n loadings each draw's factors are
+    sign-matched to; its width sets the number of factors.
+
+    Returns {"loadings": (draws, k, n), "sd": (draws, n)}, sd being each
+    factor's standard deviation. Needs no nulls.
+    """
+    mat = to_pl_df(df).to_numpy().astype(float)
+    _, ids = np.unique(np.asarray(groups), return_inverse=True)
+    n_groups, k = ids.max() + 1, mat.shape[1]
+    # per-group sums are enough to rebuild any draw's covariance without touching the rows again
+    rows, sums, cross = np.bincount(ids), np.zeros((n_groups, k)), np.zeros((n_groups, k, k))
+    np.add.at(sums, ids, mat)
+    np.add.at(cross, ids, mat[:, :, None] * mat[:, None, :])
+
+    times = np.random.default_rng(seed).multinomial(n_groups, np.full(n_groups, 1 / n_groups), size=draws)
+    n = (times @ rows)[:, None, None].astype(float)
+    mean = (times @ sums)[:, :, None] / n
+    cov = (np.tensordot(times, cross, axes=1) - n * mean @ mean.transpose(0, 2, 1)) / np.maximum(n - 1, 1)
+    evals, evecs = np.linalg.eigh(cov)
+    width = reference.shape[1]
+    loadings = evecs[:, :, ::-1][:, :, :width]  # eigh sorts ascending
+    sign = np.where((loadings * reference).sum(axis=1, keepdims=True) < 0, -1.0, 1.0)
+    return {"loadings": loadings * sign, "sd": np.sqrt(np.clip(evals[:, ::-1][:, :width], 0, None))}
+
+
 def roll_pca_fair_value(
     df: Union[pl.DataFrame, pd.DataFrame],
     lookback: Optional[int] = 252,

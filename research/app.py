@@ -31,6 +31,7 @@ from dashboard.charts import (
     coverage_chart,
     gate_chart,
     regime_gate_chart,
+    regime_loadings_chart,
     curve_fit_chart,
     hedge_weights_chart,
     ladder_chart,
@@ -45,6 +46,7 @@ from dashboard.charts import (
 from dataclasses import asdict
 from research.regimes import REGIMES, STATES, RegimeParams, regime_column, regimes, with_regimes
 from research.curve_pca import PCA_TENORS, PCA_WINDOWS, pca_curve
+from research.regime_pca import ALL as RP_ALL, CUSTOM_CUTS, DRIVERS, FACTORS, MIN_DAYS, UNITS, regime_pca
 from research.term_premium import CURVE as TP_CURVE, FLY as TP_FLY, TP_WINDOWS, term_premium
 from research.inflation_carry import BREAKEVENS, HORIZONS, carry, carry_table, load_inflation
 from research.sofr_ff import AHEADS as SF_AHEADS, LOOKBACKS as SF_LOOKBACKS, study as sofr_ff_study
@@ -591,6 +593,7 @@ REMEMBERED = [
     "bt-signal-stops", "bt-stop", "bt-max-half-lives", "bt-cost", "bt-lag",
     "weighting", "beta-lb", "custom-kind", "custom-leg-1", "custom-leg-2", "custom-leg-3",
     "fv-pca-tenors", "fv-pca-start", "fv-pca-window", "fv-pca-factors", "tp-start", "tp-lookback",
+    "rp-regime", "rp-cut", "rp-low", "rp-high", "rp-tenors", "rp-days", "rp-size", "rp-start",
     "infl-horizon", "infl-start",
     "sf-ahead", "sf-lookback", "sf-adjust", "sf-entry", "sf-exit", "sf-hold", "sf-cost", "cta-tenor", "cta-start",
     "gm-start", "gm-cftc-lookback",
@@ -1443,6 +1446,60 @@ def pca_view(result: dict, window: int, n_components: int) -> html.Div:
     ])
 
 
+def regime_pca_view(result: dict, params: RegimeParams) -> html.Div:
+    """Each factor's sensitivity along the curve by regime, what it explains in each, and when each state held."""
+    states, now, labelled = result["states"], result["current"], result["labelled"]
+    driver, tenors = result["driver"], result["tenors"]
+    title, units = DRIVERS[driver], UNITS[driver]
+    fitted = [s for s in states if s in result["overlap"]]
+    shown = f"{now['value']:.2f}" if units == "correlation" else f"{now['value']:.0f} {units}"
+    per = f"{result['days']}-day" if result["days"] > 1 else "daily"
+    unit = f"bp per 1-sd {per} move"  # not σ: titles are upper-cased
+    headers = {"point": "", **{s: f"{s} · now" if s == now["state"] else s for s in states}}
+
+    def bold_if_different(column, _value, row):
+        return {"fontWeight": "bold"} if row.get(f"clear_{column}") else None
+
+    factors = []
+    for pc, name in FACTORS.items():
+        frame = result["sensitivity"][pc]
+        along = frame.head(len(tenors))
+        factors.append(html.Div([
+            chart_image(regime_loadings_chart(tenors, along[RP_ALL].to_list(),
+                                              {s: along[s].to_list() for s in fitted}, states, f"{pc} · {name}", unit),
+                        # one shape for all three, so the tables under them line up
+                        style={**CHART_IMG, "marginBottom": 14, "aspectRatio": "1.45", "objectFit": "contain"}),
+            table(_formatted(frame, {c: "{:+.2f}" for c in [RP_ALL, *fitted]}), title=f"{pc} · {name} · {unit}",
+                  columns=["point", RP_ALL, *fitted], headers=headers, cell_style=bold_if_different),
+        ], style={"flex": "1 1 380px", "minWidth": 0}))
+
+    thin = [s for s in states if s not in fitted]
+    changed = [f"{pc} in {s} ({overlap:.2f})" for s in fitted
+               for pc, overlap in zip(FACTORS, result["overlap"][s]) if overlap < 0.8]
+    return html.Div([
+        _stats_bar(stat_block("as of", str(labelled["ts"][-1])), stat_block(f"{title} now", now["state"]),
+                   stat_block("value", shown), stat_block("since", str(now["since"])),
+                   stat_block("sample", f"{labelled['from'][0]} → {labelled['ts'][-1]}")),
+        html.Div(factors, style={"display": "flex", "gap": 18, "flexWrap": "wrap"}),
+        note("How far each yield, curve or fly moves when the factor makes a + move: PC1 + is yields up, PC2 + is "
+             "steeper, PC3 + is the belly up against the wings. " +
+             ("Each regime takes its own 1-sd move, so vol and shape both differ. " if result["own_size"] else
+              "Every regime takes the same shock (the all-days 1-sd move), so only the shape differs. ") +
+             "Bold: clearly different from all other days, by more than 2 standard errors (resampling whole episodes) "
+             "and a tenth of the factor's average move. With this many cells, an odd bold one can be luck.", "dim"),
+        note(f"Not fitted, fewer than {MIN_DAYS} changes: {', '.join(thin)}.", "warn") if thin else None,
+        note(f"A different factor, not just a different size (overlap with the all-days one, 1 = same shape): "
+             f"{', '.join(changed)}.", "warn") if changed else None,
+        html.Div(table(_formatted(result["summary"], {**{f"{pc}_share": "{:.1%}" for pc in FACTORS},
+                                                      **{f"{pc}_move": "{:.1f}" for pc in FACTORS}}),
+                       title=f"what each factor explains, and its 1-sd {per} move (bp, averaged across tenors)",
+                       headers={**{f"{pc}_share": f"{pc} explains" for pc in FACTORS},
+                                **{f"{pc}_move": f"{pc} 1-sd" for pc in FACTORS}}), style={"marginTop": 16}),
+        _png_img(regime_timeline_chart(result["series"], states, f"{title} · {units}", units,
+                                       result["cuts"] or regime_thresholds(params)[driver])),
+    ])
+
+
 def trade_distribution(pnl: np.ndarray) -> dcc.Graph:
     """Histogram of closed-trade P&L; bins below zero red, above green."""
     pnl = pnl[np.isfinite(pnl)]
@@ -1681,6 +1738,63 @@ def pca_controls() -> html.Div:
     ], className="research-controls")
 
 
+def regime_pca_controls() -> html.Div:
+    def choice(id_, label, value, options):
+        return field(label, dcc.Dropdown(id=id_, value=value, clearable=False,
+                                         options=[{"label": text, "value": v} for v, text in options]))
+
+    starts = {"3y": " (none Dec 2007 – Nov 2008)", "7y": " (from 2009)", "20y": " (from 2020)"}
+    low, high = CUSTOM_CUTS["policy"]
+    return html.Div([
+        choice("rp-regime", "regime defined by", "policy", DRIVERS.items()),
+        choice("rp-cut", "states cut at", "own", [
+            ("own", "the regime's own thresholds"), ("thirds", "bottom / top third of the sample"),
+            ("quarters", "bottom / top quarter of the sample"), ("custom", "my own cut-offs")]),
+        field("low state below", dcc.Input(id="rp-low", type="number", value=low, debounce=True, style=INPUT)),
+        field("high state at or above", dcc.Input(id="rp-high", type="number", value=high, debounce=True, style=INPUT)),
+        field("part of the curve", dcc.Checklist(
+            id="rp-tenors", value=["2y", "5y", "10y", "30y"],
+            options=[{"label": f" {t}{starts.get(t, '')}", "value": t} for t in PCA_TENORS],
+            labelStyle={"display": "block", "fontSize": 12, "marginBottom": 3, "color": TEXT},
+            inputStyle={"marginRight": 5})),
+        choice("rp-days", "yield changes over", 1, [(1, "1 day"), (5, "5 days"), (20, "20 days")]),
+        choice("rp-size", "factor move", "same", [
+            ("same", "same shock in every regime (shape only)"), ("own", "each regime's own 1-sd (shape and vol)")]),
+        choice("rp-start", "history from", "2000-01-01", [
+            ("2000-01-01", "2000"), ("2010-01-01", "2010"), ("2015-01-01", "2015"), ("2020-01-01", "2020")]),
+        info("How the regimes are defined",
+             "Policy cycle, rate vol, implied vol, oil and inflation are the Regimes tab's, with its current "
+             "settings. 10y direction (±15bp over 20 days, ±25bp over 60), 2s10s slope (below 0 / 100bp and up) "
+             "and 10y level (below 2% / 4% and up) are read off the curve.",
+             "Any of them can be cut again at the sample's own thirds or quarters, or at your cut-offs, in the units "
+             "of its chart. Sample cuts use the whole history, so they describe; they are not a live signal. The "
+             "Regimes tab's confirmation period applies to every definition."),
+        info("How the sensitivities are built",
+             "PCA is fitted on yield changes (bp, not scaled by vol), once on all days and once per state. A "
+             "sensitivity is the loading times the size of the factor move; a curve or fly is the sum over its legs "
+             "(2s10s = 10y − 2y, 2s5s10s = 2 × 5y − 2y − 10y).",
+             "A change counts in the state known at the close it starts from, so a big day does not choose its own "
+             "regime. Repeated holiday closes are dropped, and no change spans a hole in the data.",
+             "Episodes are unbroken runs of a state. A few long ones can make most of a sample, so whether a state "
+             "differs is judged by resampling episodes, not days. Multi-day changes overlap."),
+    ], className="research-controls")
+
+
+def regime_pca_section() -> html.Div:
+    return html.Div([
+        html.Div([html.Div("PCA BY REGIME", style=HEADING), note(
+            "How each part of the curve responds to level, slope and curvature in different environments: the same "
+            "factor shock, read off a PCA of the days in each regime. Changes apply as you make them.", "dim")],
+            className="research-banner", style={"display": "block"}),
+        html.Div(style={"display": "grid", "gridTemplateColumns": "300px minmax(0, 1fr)", "gap": 26,
+                        "alignItems": "start"}, children=[
+            regime_pca_controls(),
+            loader(html.Div(id="rp-out")),
+        ]),
+        dcc.Store(id="rp-shown"),
+    ], style={"borderTop": f"1px solid {BORDER}", "marginTop": 24, "paddingTop": 18})
+
+
 def pca_tab() -> html.Div:
     return html.Div([
         html.Div([html.Div("PCA · CURVE FAIR VALUE", style=HEADING), note(
@@ -1693,6 +1807,7 @@ def pca_tab() -> html.Div:
             loader(html.Div(id="fv-pca-out")),
         ]),
         dcc.Store(id="fv-pca-settings"),
+        regime_pca_section(),
     ])
 
 
@@ -1790,11 +1905,16 @@ def regime_parts(series: pl.DataFrame) -> list:
             for col, label in labels.items() if col in series.columns and row.get(col) is not None]
 
 
+def regime_thresholds(params: RegimeParams) -> dict[str, tuple]:
+    """Each regime's cut-offs on its own chart; none for the vols, which are cut on their percentile."""
+    return {"policy": (-params.cycle_threshold_bp, params.cycle_threshold_bp), "vol": (), "implied": (),
+            "inflation": (params.inflation_low_bp, params.inflation_high_bp),
+            "oil": (params.oil_low, params.oil_high)}
+
+
 def regimes_view(result: dict, params: RegimeParams, window: str = REGIME_WINDOW) -> html.Div:
     """One card per regime: today's state, its timeline (zoomed to ``window``), and its full-history episodes."""
-    thresholds = {"policy": (-params.cycle_threshold_bp, params.cycle_threshold_bp), "vol": (), "implied": (),
-                  "inflation": (params.inflation_low_bp, params.inflation_high_bp),
-                  "oil": (params.oil_low, params.oil_high)}
+    thresholds = regime_thresholds(params)
     cards = []
     for name, r in result.items():
         now = r["current"]
@@ -3668,6 +3788,45 @@ def register_callbacks(app) -> None:
         except Exception as exc:
             return note(f"PCA failed: {type(exc).__name__}: {exc}", "bad"), None
         return pca_view(result, settings["window"], settings["factors"]), settings
+
+    @app.callback(Output("rp-low-field", "style"), Output("rp-high-field", "style"), Input("rp-cut", "value"))
+    def _rp_custom_fields(cut):
+        style = {"marginBottom": 12} if cut == "custom" else {"display": "none"}
+        return style, style
+
+    @app.callback(Output("rp-low", "value"), Output("rp-high", "value"), Input("rp-regime", "value"),
+                  prevent_initial_call=True)
+    def _rp_custom_cuts(driver):
+        return CUSTOM_CUTS[driver]  # each regime has its own units
+
+    @app.callback(Output("rp-out", "children"), Output("rp-shown", "data"),
+                  Input("bench-tabs", "value"), Input("fv-tabs", "value"), Input("rp-regime", "value"),
+                  Input("rp-cut", "value"), Input("rp-low", "value"), Input("rp-high", "value"),
+                  Input("rp-tenors", "value"), Input("rp-days", "value"), Input("rp-size", "value"),
+                  Input("rp-start", "value"), State("rp-shown", "data"),
+                  State("reg-confirm", "value"), State("reg-pricing", "value"), State("reg-vol-window", "value"),
+                  State("reg-vol-rank", "value"), State("reg-vol-bands", "value"), State("reg-oil-window", "value"),
+                  State("reg-oil-bands", "value"), State("reg-infl-bands", "value"))
+    def _regime_pca(tab, fv_tab, driver, cut, low, high, tenors, days, size, start, shown, *regime_settings):
+        # Runs when the PCA tab is opened and on every change of its controls; coming back with nothing changed
+        # (here or on the Regimes tab) keeps what is there.
+        if tab != "fv" or fv_tab != "pca":
+            return no_update, no_update
+        params = regime_params(*regime_settings)
+        settings = dict(driver=driver, cut=cut, custom=[low, high] if cut == "custom" else None,
+                        tenors=[t for t in PCA_TENORS if t in (tenors or [])], days=days, own_size=size == "own",
+                        start=start)
+        key = {**settings, "params": asdict(params)}
+        if key == shown:
+            return no_update, no_update
+        if len(settings["tenors"]) < 3:
+            return note("Choose at least three tenors.", "warn"), None
+        if cut == "custom" and (low is None or high is None or low > high):
+            return note("Give both cut-offs, the low one at or below the high one.", "warn"), None
+        try:
+            return regime_pca_view(regime_pca(**settings, params=params), params), key
+        except Exception as exc:
+            return note(f"PCA by regime failed: {type(exc).__name__}: {exc}", "bad"), None
 
     @app.callback(Output("scatter-feature", "options"), Output("scatter-feature", "value"),
                   Input("research-level-data", "data"), State("scatter-feature", "value"))
