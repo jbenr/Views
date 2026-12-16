@@ -20,15 +20,18 @@ bonds print, are dropped.
 A coupon date with no priced C-STRIP that day takes a discount factor log-linear in time between its
 neighbours. STRIPS whose price and yield imply a maturity far from the stored one are set aside: sec.strips
 holds the wrong maturity for a few C-STRIPS (the first-coupon TINT override in data_pull/pull_strips.py
-overwrites CUSIPs that pay later). C-STRIP prices start 2026-05-08, so the history does too.
+overwrites CUSIPs that pay later). The history starts in 2000. Bloomberg prices the quarterly C-STRIPS (the 15th
+of Feb, May, Aug and Nov) every day; month-end and mid-month ones are patchy, so between quarterly dates the
+curve is often interpolated. sec.strips holds the P-STRIPS of outstanding bonds only, and matured ones have
+little Bloomberg history, so reconstitution and the corpus premium cover few bonds before about 2022.
 
 Along the curve, bonds are grouped by years left to maturity around each benchmark tenor (TENOR_BUCKETS), and
 each group's median, mean and quartiles are kept day by day. The signal test asks of each group's median two
 things, measured from the next close (a value seen at today's close is acted on tomorrow): does it revert
 (its correlation with its own change over the next h days, and its AR(1) half-life), and does it lead the
 tenor's generic yield (correlation with that yield's change over the same days). A third column asks whether
-single bonds revert: each bond's z against its own history so far against its own change. Windows overlap and
-the history is months long, so t uses only non-overlapping windows and the numbers describe, they do not prove.
+single bonds revert: each bond's z against its own history so far against its own change. Windows overlap, so t
+uses only non-overlapping windows and the numbers describe, they do not prove.
 """
 
 from __future__ import annotations
@@ -48,7 +51,7 @@ from stats import half_life  # noqa: E402
 from utils.helpers import query_db  # noqa: E402
 from utils.market_data import load_wide  # noqa: E402
 
-START = "2026-05-01"
+START = "2000-01-01"
 UNIT = 32                      # richness in 32nds of a point
 MATURITY_TOLERANCE = 0.1       # years between a STRIP's stored maturity and the one its price and yield imply
 TENORS = (2, 3, 5, 7, 10, 20, 30)
@@ -60,6 +63,7 @@ MEASURES = ("recon", "rich", "corpus")  # vs reconstitution, vs the C-STRIP curv
 HORIZONS = (5, 10, 20)
 CHANGE_DAYS = 20
 FULL_DAY = 0.9                 # a day counts when at least this share of the usual number of bonds is valued
+FULL_DAY_WINDOW = 21           # the usual number: the median count over this many closes, up to and including the day
 Z_MIN_DAYS = 40
 
 
@@ -106,7 +110,8 @@ def load_bonds(start: str = START) -> pl.DataFrame:
 
     Reopenings give a CUSIP several auction rows; coupon and maturity are the same on all of them, the issue
     date and original term are the first auction's, the term read as its standard tenor. Days before the
-    bond settles (when-issued) are dropped.
+    bond settles (when-issued) are dropped. Callable bonds (the 1979-84 thirty-years, gone by 2014) are left out:
+    priced to their call, they read hundreds of bp cheap to strips discounted to final maturity.
     """
     raw = query_db(
         """
@@ -116,7 +121,7 @@ def load_bonds(start: str = START) -> pl.DataFrame:
                    (array_agg(original_security_term ORDER BY issue_date))[1] AS term
             FROM sec.auctioned_securities
             WHERE security_type IN ('Note', 'Bond') AND int_rate IS NOT NULL AND maturity_date > %s
-              AND inflation_index_security = 'No' AND floating_rate = 'No'
+              AND inflation_index_security = 'No' AND floating_rate = 'No' AND callable = 'No'
             GROUP BY cusip)
         SELECT e.ts, t.cusip, t.coupon, t.maturity, t.issue, t.term, e.px_last::float AS clean
         FROM terms t JOIN md.ust_eod e ON e.cusip = t.cusip
@@ -231,14 +236,18 @@ def value_bonds(bonds: pl.DataFrame, flows: pl.DataFrame, accrued: pl.DataFrame,
     return out.sort("cusip", "ts")
 
 
-def full_days(valued: pl.DataFrame, share: float = FULL_DAY) -> pl.DataFrame:
-    """Only the days on which at least `share` of the usual (median) number of bonds was valued.
+def full_days(valued: pl.DataFrame, share: float = FULL_DAY, window: int = FULL_DAY_WINDOW) -> pl.DataFrame:
+    """Only the days on which at least `share` of the usual number of bonds was valued.
 
     On bond-market holidays Bloomberg still stores a close for every STRIP but only stale ones for some bonds,
-    and a bad STRIPS day can leave the long end unpriced: either way, a partial day is dropped.
+    and a bad STRIPS day can leave the long end unpriced: either way, a partial day is dropped. The usual number
+    is the median over the `window` closes up to the day, not over the whole history: the universe has grown from
+    about 150 bonds a day in 2000 to about 340, and a whole-history median reads the early years as partial.
     """
-    count = pl.len().over("ts")
-    return valued.filter(count >= share * valued.group_by("ts").len()["len"].median())
+    counts = (valued.group_by("ts").len().sort("ts")
+              .with_columns(pl.col("len").rolling_median(window, min_samples=1).alias("usual")))
+    full = counts.filter(pl.col("len") >= share * pl.col("usual"))["ts"]
+    return valued.filter(pl.col("ts").is_in(full.implode()))
 
 
 def with_history_stats(valued: pl.DataFrame, measures=MEASURES, change_days: int = CHANGE_DAYS,

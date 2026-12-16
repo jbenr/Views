@@ -91,6 +91,16 @@ def test_a_strip_whose_price_contradicts_its_maturity_is_set_aside():
     assert kept["cusip"].to_list() == ["right"] and aside["cusip"].to_list() == ["wrong"]
 
 
+def test_full_days_drops_a_holiday_but_keeps_the_years_before_the_universe_grew():
+    days = _weekdays(dt.date(2010, 1, 4), 120)
+    holiday = days[100]
+    counts = {d: 100 if i < 60 else 200 for i, d in enumerate(days)}  # the universe doubles halfway through
+    counts[holiday] = 120  # only stale closes for some bonds
+    valued = pl.DataFrame({"ts": [d for d in days for _ in range(counts[d])]})
+    kept = set(S.full_days(valued)["ts"].unique())
+    assert set(days[:60]) <= kept and holiday not in kept and len(kept) == len(days) - 1
+
+
 def test_bonds_on_the_strip_curve_are_fair_and_the_corpus_premium_splits_the_measures():
     days = _weekdays(dt.date(2026, 11, 2), 5)
     gap = dt.date(2031, 5, 15)  # a coupon date of A with no C-STRIP: log-linear between neighbours, exact here

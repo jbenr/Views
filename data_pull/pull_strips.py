@@ -11,6 +11,9 @@ Usage:
     python pull_strips.py                        # incremental update
     python pull_strips.py --backfill 2020-01-01  # force start date
     python pull_strips.py full                   # full historical refresh
+
+A backfill or full refresh also discovers and pulls the coupon STRIPS that have
+matured since its start date; an incremental run only covers live ones.
 """
 
 from __future__ import annotations
@@ -125,14 +128,14 @@ def get_grouped_pulls(
     return dict(groups)
 
 
-def get_active_strip_cusips(conn) -> list[str]:
-    """CUSIPs from sec.strips where maturity > today."""
+def get_active_strip_cusips(conn, since: dt.date) -> list[str]:
+    """CUSIPs from sec.strips that mature after `since`."""
     with conn.cursor() as cur:
         cur.execute("""
             SELECT cusip FROM sec.strips
-            WHERE maturity_date > CURRENT_DATE
+            WHERE maturity_date > %s
             ORDER BY cusip;
-        """)
+        """, (since,))
         return [r[0] for r in cur.fetchall()]
 
 
@@ -303,8 +306,12 @@ def _generate_coupon_dates(dated: dt.date, maturity: dt.date) -> list[dt.date]:
     return sorted(out)
 
 
-def get_parent_coupon_schedules(conn) -> pd.DataFrame:
-    """Stripable Note/Bond parents with future maturity + their schedule fields."""
+def get_parent_coupon_schedules(conn, since: dt.date) -> pd.DataFrame:
+    """Stripable Note/Bond parents maturing after `since` + their schedule fields.
+
+    Matured parents count without a corpus CUSIP: auctions before ~2010 lack the field, and
+    Bloomberg's lookup of each coupon date decides whether its C-STRIP exists.
+    """
     with conn.cursor() as cur:
         cur.execute("""
             SELECT DISTINCT ON (cusip)
@@ -319,29 +326,29 @@ def get_parent_coupon_schedules(conn) -> pd.DataFrame:
                 NULLIF(tint_cusip_2, 'null') AS tint_cusip_2
             FROM sec.auctioned_securities
             WHERE security_type IN ('Note', 'Bond')
-              AND maturity_date > CURRENT_DATE
+              AND maturity_date > %s
               AND dated_date IS NOT NULL
-              AND NULLIF(corpus_cusip, 'null') IS NOT NULL
+              AND (NULLIF(corpus_cusip, 'null') IS NOT NULL OR maturity_date <= CURRENT_DATE)
             ORDER BY cusip, record_date DESC;
-        """)
+        """, (since,))
         rows = cur.fetchall()
         cols = [d[0] for d in cur.description]
     return pd.DataFrame(rows, columns=cols)
 
 
-def fetch_coupon_strip_universe(bbg: Bbg, conn) -> pd.DataFrame:
-    """Discover coupon STRIP CUSIPs and return a DataFrame ready for upsert."""
-    parents = get_parent_coupon_schedules(conn)
+def fetch_coupon_strip_universe(bbg: Bbg, conn, since: dt.date) -> pd.DataFrame:
+    """Discover coupon STRIP CUSIPs paying on or after `since` and return a DataFrame ready for upsert."""
+    parents = get_parent_coupon_schedules(conn, since)
     if parents.empty:
         return pd.DataFrame()
 
-    # Standard semi-annual coupon dates from each parent (future only).
+    # Standard semi-annual coupon dates from each parent, from `since` on.
     today = dt.date.today()
     all_dates: set[dt.date] = set()
     for r in parents.itertuples(index=False):
         all_dates.update(
             d for d in _generate_coupon_dates(r.dated_date, r.maturity_date)
-            if d >= today
+            if d >= since
         )
 
     dates_sorted = sorted(all_dates)
@@ -501,11 +508,16 @@ def main() -> None:
     except Exception as e:
         print(f"  Warning: Treasury Direct fetch failed ({e}). Proceeding with existing sec.strips.")
 
+    force_start = dt.datetime.strptime(args.backfill, "%Y-%m-%d").date() if args.backfill else None
+    if args.mode.lower() in ("full", "all", "refresh"):
+        force_start = dt.date(2000, 1, 1)
+    since = force_start or dt.date.today()  # a backfill reaches STRIPS that matured since its start
+
     # Step 2: discover coupon STRIP CUSIPs from parent bonds + Bloomberg lookup.
     bbg = Bbg()
     print("Discovering coupon STRIP CUSIPs from parent bond schedules…")
     try:
-        coupons = fetch_coupon_strip_universe(bbg, conn)
+        coupons = fetch_coupon_strip_universe(bbg, conn, since)
         if coupons.empty:
             print("  No coupon STRIPS discovered.")
         else:
@@ -515,15 +527,11 @@ def main() -> None:
         print(f"  Warning: coupon STRIP discovery failed ({e}). Continuing.")
 
     # Step 3: pull EOD from Bloomberg
-    cusips = [c for c in get_active_strip_cusips(conn) if c not in STRIP_CUSIPS]
+    cusips = [c for c in get_active_strip_cusips(conn, since) if c not in STRIP_CUSIPS]
     if not cusips:
         print("No active STRIPS CUSIPs found. Nothing to pull from Bloomberg.")
         conn.close()
         return
-
-    force_start = dt.datetime.strptime(args.backfill, "%Y-%m-%d").date() if args.backfill else None
-    if args.mode.lower() in ("full", "all", "refresh"):
-        force_start = dt.date(2000, 1, 1)
 
     groups = get_grouped_pulls(conn, cusips, force_start)
 
