@@ -8,7 +8,8 @@ regressions of the target y on the input x, each with its own job:
   hedge   changes OLS   dy = c + bC * dx     "what ratio of x neutralises y's daily moves?"
 
 The hedge's bC is fit over the hedge lookback by rolling OLS or by a Kalman filter
-refit every day on that window (HEDGE_FITS), swept like the lookback.
+refit every day on that window (HEDGE_FITS), swept like the lookback -- or, as the
+"levels" hedge fit, by rolling OLS on levels instead of changes.
 
 The trade is the PORTFOLIO y hedged by x: hold y and -bC x, with bC frozen at
 entry. An input that isn't itself tradable (vol, macro) can't be held as a
@@ -79,8 +80,9 @@ HEDGE_LOOKBACKS = [63, 126, 252]  # changes-OLS lookbacks for the hedge ratio, s
 #   ols        rolling OLS on daily changes
 #   kalman     Kalman filter refit every day on the window, beta pulled back (AR(1)) to the window's OLS beta
 #   kalman_rw  the same with a random-walk beta: recency-weighted, its decay fitted every day
+#   levels     rolling OLS on levels, y = a + b x: the signal's own fit, over the hedge lookback
 # A setup from before this was a knob is ols.
-HEDGE_FITS = ("ols", "kalman", "kalman_rw")
+HEDGE_FITS = ("ols", "kalman", "kalman_rw", "levels")
 HEDGE_FIT_DEFAULT = ["ols"]
 Z_ENTRIES = [1.5, 2.0, 2.5]
 RAW_ENTRIES = [5.0, 10.0, 15.0, 20.0]
@@ -138,17 +140,24 @@ def hedgeable(name: str) -> bool:
     return name in CATALOG or name in TRADEABLE_LEGS
 
 
+def hedge_on(hedge_fit: str) -> str:
+    """What a hedge fit regresses, for labels: "levels" or "changes"."""
+    return "levels" if hedge_fit == "levels" else "changes"
+
+
 def _front_pad(values: np.ndarray, n: int) -> np.ndarray:
     return np.r_[np.full(n - len(values), np.nan), values]
 
 
 def hedge_beta(y: np.ndarray, x: np.ndarray, hedge_lookback: int, hedge_fit: str = "ols") -> np.ndarray:
-    """The changes hedge ratio through each bar, fit over ``hedge_lookback`` bars the
-    ``hedge_fit`` way (HEDGE_FITS). y and x are aligned with no gaps."""
+    """The hedge ratio through each bar, fit over ``hedge_lookback`` bars the ``hedge_fit``
+    way (HEDGE_FITS): on changes, or on levels. y and x are aligned with no gaps."""
     if hedge_fit == "ols":
         beta = roll_lr_diff(pl.Series(x), pl.Series(y), lookback=hedge_lookback)["beta"]
     elif hedge_fit in ("kalman", "kalman_rw"):
         beta = kalman_beta(x, y, lookback=hedge_lookback, phi=1.0 if hedge_fit == "kalman_rw" else None)["beta"]
+    elif hedge_fit == "levels":
+        beta = roll_lr(pl.Series(x), pl.Series(y), lookback=hedge_lookback)["beta"]
     else:
         raise ValueError(f"unknown hedge fit {hedge_fit!r}; expected one of {HEDGE_FITS}")
     return _front_pad(beta.to_numpy().astype(float), len(y))
@@ -418,12 +427,57 @@ def setup_trades(frame: pl.DataFrame, target: str, setup: dict, cost: float = CO
 
 # ---- bake: the whole search -------------------------------------------------
 
+# A bake skips the setups that would only repeat another one's trades:
+#   - an input that can't be held as a hedge trades the target alone, so its hedge lookback
+#     and fit change nothing but how soon the walk can start (an entry waits for a hedge beta,
+#     held or not): it is walked once, at the shortest hedge lookback and the first fit;
+#   - with no hedge the "portfolio" basis is the target alone, the same for every input: skipped;
+#   - a levels hedge over the signal's own window makes the portfolio basis the levels fit's own
+#     residual, held at its own beta, so it trades the levels basis's trades except where the
+#     residual's sigma comes in (z entries, sigma stops), which the two bases estimate apart:
+#     its SIGMA_FREE configs are skipped when the levels basis is baked too.
+# bake_size counts what is left, so the app's grid size is what the bake walks.
+SIGMA_FREE = (pl.col("scale") == "raw") & (pl.col("stop") == 0)
+
+
+def bake_hedges(name: str, hedge_lookbacks, hedge_fits) -> list[tuple[int, str]]:
+    """The (hedge lookback, hedge fit) pairs a bake walks for one input."""
+    if hedgeable(name):
+        return list(product(hedge_lookbacks, hedge_fits))
+    return [(min(hedge_lookbacks), hedge_fits[0])] if len(hedge_lookbacks) and len(hedge_fits) else []
+
+
+def bake_bases(name: str, bases) -> list[str]:
+    """The signal bases a bake walks for one input."""
+    return [b for b in bases if hedgeable(name) or b == "levels"]
+
+
+def same_trade(basis: str, hedge_fit: str, hedge_lookback: int, lookback: int, bases) -> bool:
+    """Does this model's SIGMA_FREE configs repeat the levels basis's trades?"""
+    return basis == "portfolio" and hedge_fit == "levels" and hedge_lookback == lookback and "levels" in bases
+
+
+def bake_size(names, lookbacks, hedge_lookbacks, hedge_fits, bases, n_configs: int,
+              n_sigma_free: int) -> tuple[int, int]:
+    """(setups a bake walks, duplicates it skips) for ``n_configs`` configs a model, of which
+    ``n_sigma_free`` are SIGMA_FREE. Inputs short of history are skipped later, so the bake
+    may walk fewer."""
+    walked = skipped = 0
+    for name in names:
+        hedges, name_bases = bake_hedges(name, hedge_lookbacks, hedge_fits), bake_bases(name, bases)
+        skipped += (len(hedge_lookbacks) * len(hedge_fits) - len(hedges)) * len(lookbacks) * len(name_bases) * n_configs
+        for (hedge_lookback, hedge_fit), lookback, basis in product(hedges, lookbacks, name_bases):
+            repeat = n_sigma_free if same_trade(basis, hedge_fit, hedge_lookback, lookback, bases) else 0
+            walked += n_configs - repeat
+            skipped += repeat
+    return walked, skipped
+
 
 def bake(panel, inputs: list[str], lookbacks=LOOKBACKS, hedge_lookbacks=HEDGE_LOOKBACKS,
          configs: pl.DataFrame | None = None, cost: float = COST, progress=None, bases=BASES,
          keep_trades: bool = False, hedge_fits=HEDGE_FIT_DEFAULT) -> dict:
     """Walk every (input, signal lookback, hedge lookback, hedge fit, signal basis, config)
-    for the panel's target.
+    for the panel's target, less the setups that would repeat another's trades (above).
 
     Returns ``board`` (one row per setup that traded, with its strategy stats),
     ``skipped`` (inputs without enough overlap, with the reason), ``data_end`` (the
@@ -441,8 +495,9 @@ def bake(panel, inputs: list[str], lookbacks=LOOKBACKS, hedge_lookbacks=HEDGE_LO
     unknown = [f for f in hedge_fits if f not in HEDGE_FITS]
     if unknown:
         raise ValueError(f"unknown hedge fit {unknown}; expected some of {HEDGE_FITS}")
-    total, k = len(names) * len(lookbacks) * len(hedge_lookbacks) * len(hedge_fits), 0
-    for name, hedge_lookback, hedge_fit in product(names, hedge_lookbacks, hedge_fits):
+    plan = [(name, *h) for name in names for h in bake_hedges(name, hedge_lookbacks, hedge_fits)]
+    total, k = len(plan) * len(lookbacks), 0
+    for name, hedge_lookback, hedge_fit in plan:
         if name not in data.columns:
             skipped += [dict(input=name, lookback=lb, reason="not in panel") for lb in lookbacks]
             k += len(lookbacks)
@@ -467,10 +522,12 @@ def bake(panel, inputs: list[str], lookbacks=LOOKBACKS, hedge_lookbacks=HEDGE_LO
             k += 1
             usable = np.flatnonzero(np.isfinite(arrays["entry_z"]))
             split = int(usable[0] + (len(y) - usable[0]) // 2) if len(usable) else len(y)
-            # with no hedge the "portfolio" is the target alone, the same for every input: skip it
-            for basis in [b for b in bases if hedge or b == "levels"]:
-                _walk_basis(name, lookback, hedge_lookback, hedge_fit, basis, y, x, ts, arrays, fits, lookbacks,
-                            configs, hedge, cost, split, board_frames, trade_frames if keep_trades else None)
+            for basis in bake_bases(name, bases):
+                walked = (configs.filter(~SIGMA_FREE) if same_trade(basis, hedge_fit, hedge_lookback, lookback, bases)
+                          else configs)
+                if len(walked):
+                    _walk_basis(name, lookback, hedge_lookback, hedge_fit, basis, y, x, ts, arrays, fits, lookbacks,
+                                walked, hedge, cost, split, board_frames, trade_frames if keep_trades else None)
     return {"board": pl.concat(board_frames) if board_frames else pl.DataFrame(),
             "trades": pl.concat(trade_frames) if trade_frames else pl.DataFrame(),
             "skipped": pl.DataFrame(skipped), "data_end": data["ts"].max()}

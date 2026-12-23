@@ -401,7 +401,8 @@ def _overview_details(row: dict, state: dict, live: dict | None, held: dict | No
         from oven.engine import hedgeable
         hedged = hedgeable(strategy.feature)
         construction += [("hedge", f"β×{strategy.feature}" if hedged else "none"),
-                         ("β fit", f"Δ {setup.get('hedge_fit', 'ols')} · {setup['hedge_lb']} bars") if hedged
+                         ("β fit", f"{'' if setup.get('hedge_fit') == 'levels' else 'Δ '}"
+                                   f"{setup.get('hedge_fit', 'ols')} · {setup['hedge_lb']} bars") if hedged
                          else ("input", strategy.feature),
                          ("signal", f"{setup['basis']} · {setup['lookback']} bars")]
         data = state.get("data")

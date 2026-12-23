@@ -68,7 +68,7 @@ GRID_CONTROLS = {
     "stops": ("exit · stop, entry sigmas wider (0 = none)", [0.0, 0.5, 1.0, 2.0], engine.STOPS),
     "pnl_stops": ("exit · stop loss, bps lost on the close (0 = none)", [0.0, 2.5, 5.0, 7.5, 10.0, 15.0, 20.0],
                   engine.PNL_STOPS),
-    "hedge_lookbacks": ("hedge lookback · changes fit window (d)", [21, 42, 63, 126, 189, 252, 378, 504],
+    "hedge_lookbacks": ("hedge lookback · hedge fit window (d)", [21, 42, 63, 126, 189, 252, 378, 504],
                         engine.HEDGE_LOOKBACKS),
 }
 SETUP_COLS = ["lookback", "hedge_lb", "basis", "scale", "entry", "revert", "max_hold", "stop", "hl_mult", "pnl_stop",
@@ -77,6 +77,7 @@ HEDGE_FIT_TEXT = {
     "ols": "rolling OLS on daily changes",
     "kalman": "Kalman, refit daily, pulled back to the window's β",
     "kalman_rw": "Kalman, refit daily, random-walk β (recency-weighted)",
+    "levels": "rolling OLS on levels",
 }
 SIZING_TEXT = {
     "flat": "every trade the same size",
@@ -1052,9 +1053,9 @@ def charts_view(b: dict, window: str | None, date_range=None) -> list:
         pnl_chart(daily.select("ts", "cumulative_pnl"), window_bars=bars, date_range=date_range),
         return_distribution_chart(b["trades"].select(pl.col("pnl").alias("pnl_bps")), bins=40, density=True),
         # series_chart: yaxis_title names the right-hand axis, yaxis_right_title the left one (the `left` columns)
-        series_chart(f, ["beta_levels", "beta_changes", "corr126"], "levels beta · changes beta (the hedge) · "
-                     "126d corr", "corr", left=["beta_levels", "beta_changes"], yaxis_right_title="beta",
-                     window_bars=bars),
+        series_chart(f.rename({"beta_changes": "beta_hedge"}), ["beta_levels", "beta_hedge", "corr126"],
+                     f"levels beta · hedge beta ({engine.hedge_on(setup['hedge_fit'])}) · 126d corr", "corr",
+                     left=["beta_levels", "beta_hedge"], yaxis_right_title="beta", window_bars=bars),
         series_chart(f.with_columns(  # a residual that barely reverts has a near-infinite half-life: leave those out
                          pl.when(pl.col("signal_half_life") <= 5 * setup["lookback"]).then(pl.col("signal_half_life"))
                          .otherwise(None).alias("signal_half_life")),
@@ -1119,7 +1120,8 @@ def detail_view(path: str, picked: dict, by: str, min_trades: int, window: str) 
     firing = abs(now) > setup["entry"]
     z_now, resid_now = (float(b["signal"][k].drop_nulls().drop_nans()[-1]) for k in ("z", "resid"))
     beta = latest["beta_changes"]
-    hedge_text = (f"P&L: {target} {'−' if beta >= 0 else '+'} {abs(beta):.2f} × {name} (changes β today; frozen "
+    on = engine.hedge_on(setup["hedge_fit"])
+    hedge_text = (f"P&L: {target} {'−' if beta >= 0 else '+'} {abs(beta):.2f} × {name} ({on} β today; frozen "
                   f"per trade)" if row["hedged"] else f"P&L: {target} alone ({name} isn't tradable)")
     periods = b["years"].select("year", pl.col("pnl").alias("pnl_bps"), "active_days")
     # one trade row per monthly P&L row, so the two tables beside each other stand the same height
@@ -1154,7 +1156,7 @@ def detail_view(path: str, picked: dict, by: str, min_trades: int, window: str) 
                        f"{b['position']['pnl']:+.1f} bps · {b['position']['bars']} bars" if b["position"] else "flat",
                        alert=b["position"] is not None),
             stat_block(f"now · {setup['basis']} z / resid", f"{z_now:+.2f} / {resid_now:+.1f}"),
-            stat_block("levels β / changes β", f"{latest['beta_levels']:+.3f} / {beta:+.3f}"),
+            stat_block(f"levels β / {on} hedge β", f"{latest['beta_levels']:+.3f} / {beta:+.3f}"),
             stat_block("r²", _fmt(latest["r2"], ".2f")),
             stat_block("half-life", _fmt(float(b["signal"]["half_life"][-1] or np.nan), ".1f") + "d"),
             stat_block("126d corr", _fmt(latest["corr126"], "+.2f")),
@@ -1366,14 +1368,14 @@ def bake_controls() -> html.Div:
         ], open=False),
         section("Hedge & costs", [
             _multi("hedge_lookbacks", saved),
-            html.Div([field("hedge fit · how the changes β is fit over the hedge lookback", dcc.Dropdown(
+            html.Div([field("hedge β method · fit on daily changes or on levels, over the hedge lookback", dcc.Dropdown(
                 id="oven-hedge-fits", value=_kept(saved, "hedge_fits", engine.HEDGE_FITS, engine.HEDGE_FIT_DEFAULT),
                 multi=True,
                 options=[{"label": f"{h} · {HEDGE_FIT_TEXT[h]}", "value": h} for h in engine.HEDGE_FITS])),
                 _all_none("oven-hedge-fits")]),
             field("cost · bps per round trip", dcc.Input(id="oven-cost", type="number", value=saved.get("cost", engine.COST), min=0,
                                                          step=0.1, style=INPUT)),
-        ], open=False),
+        ]),
         html.Div(id="oven-grid-size"),
         html.Button("Bake", id="oven-run", n_clicks=0, className="ref-btn",
                     style={**btn_style(primary=True), "width": "100%"}),
@@ -1466,19 +1468,24 @@ def register(app) -> None:
                   Input("oven-hedge-fits", "value"))
     def _grid_size(target, inputs, lookbacks, z, raw, reverts, hl_mults, holds, stops, pnl_stops, hedge_lbs, bases,
                    sizings, fills, rearms, gate_conditions, gate_buckets, hedge_fits):
-        bases = bases or []
-        # the portfolio basis only runs for inputs that can be held as a hedge
-        models = sum(("levels" in bases) + ("portfolio" in bases and engine.hedgeable(i))
-                     for i in dict.fromkeys(inputs or []) if i != target)
-        per_model = ((len(z or []) + len(raw or [])) * len(reverts or []) * len(holds or [])
-                     * max(len(stops or []), 1) * max(len(hl_mults or []), 1) * max(len(pnl_stops or []), 1)
-                     * max(len(sizings or []), 1) * max(len(fills or []), 1) * max(len(rearms or []), 1)
-                     * len(engine.gate_grid(gate_conditions or [], gate_buckets or [])))
-        setups = models * len(lookbacks or []) * len(hedge_lbs or []) * max(len(hedge_fits or []), 1) * per_model
+        # the grid as _bake sends it, counted by the bake's own rules, duplicates left out
+        bases = [b for b in engine.BASES if b in (bases or [])]
+        fits = [h for h in engine.HEDGE_FITS if h in (hedge_fits or [])] or list(engine.HEDGE_FIT_DEFAULT)
+        stops = stops or [0.0]
+        # every config dimension but the entries and the stop
+        rest = (len(reverts or []) * len(holds or []) * max(len(hl_mults or []), 1) * max(len(pnl_stops or []), 1)
+                * max(len(sizings or []), 1) * max(len(fills or []), 1) * max(len(rearms or []), 1)
+                * len(engine.gate_grid(gate_conditions or [], gate_buckets or [])))
+        per_model = (len(z or []) + len(raw or [])) * len(stops) * rest
+        sigma_free = len(raw or []) * (0 in stops) * rest  # raw entries with no sigma stop (engine.SIGMA_FREE)
+        names = [i for i in dict.fromkeys(inputs or []) if i != target]
+        setups, repeats = engine.bake_size(names, lookbacks or [], [int(h) for h in hedge_lbs or []], fits, bases,
+                                           per_model, sigma_free)
         # a bake keeps one board row per setup (about 400 bytes in memory), not its trades
         ram_gb = setups * 400 / 1e9
         tone = "bad" if ram_gb > 40 else "warn" if ram_gb > 10 else "dim"
-        text = f"{setups:,} setups · about {ram_gb:.1f} GB RAM for the board"
+        text = (f"{setups:,} setups" + (f" · {repeats:,} duplicates skipped" if repeats else "")
+                + f" · about {ram_gb:.1f} GB RAM for the board")
         if tone == "bad":
             text += " · too big for this machine; trim inputs or parameters"
         elif tone == "warn":

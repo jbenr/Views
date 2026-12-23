@@ -312,8 +312,8 @@ def test_hedge_fits_are_swept_and_their_setups_rewalk_to_the_board(tmp_path, mon
     panel = _panel(0.5 * x + ou, x)
     configs = config_grid(z_entries=[2.0], raw_entries=[], reverts=[1.0], max_holds=[20], stops=[0.0], hl_mults=[0.0])
     run = bake(panel, ["10y"], lookbacks=[126], hedge_lookbacks=[126], configs=configs, cost=0.5,
-               hedge_fits=["ols", "kalman", "kalman_rw"], keep_trades=True)
-    assert set(run["board"]["hedge_fit"]) == {"ols", "kalman", "kalman_rw"}
+               hedge_fits=["ols", "kalman", "kalman_rw", "levels"], keep_trades=True)
+    assert set(run["board"]["hedge_fit"]) == {"ols", "kalman", "kalman_rw", "levels"}
     ratios = {f: run["trades"].filter((pl.col("hedge_fit") == f) & (pl.col("basis") == "portfolio"))["hedge_ratio"]
               for f in ("ols", "kalman")}
     assert not np.allclose(ratios["ols"].head(5).to_numpy(), ratios["kalman"].head(5).to_numpy())
@@ -329,3 +329,67 @@ def test_hedge_fits_are_swept_and_their_setups_rewalk_to_the_board(tmp_path, mon
         assert np.isclose(trades["pnl"].sum(), row["total_pnl"], rtol=1e-4)
     with np.testing.assert_raises(ValueError):
         bake(panel, ["10y"], lookbacks=[126], hedge_lookbacks=[126], configs=configs, hedge_fits=["huber"])
+
+
+def test_levels_hedge_is_the_levels_fit_over_the_hedge_lookback():
+    from oven.engine import hedge_beta, model_arrays
+
+    rng = np.random.default_rng(5)
+    x = np.cumsum(rng.normal(0, 5, 800))
+    y = 0.5 * x + rng.normal(0, 2, 800)
+    beta = hedge_beta(y, x, 126, "levels")
+    assert np.allclose(beta, model_arrays(y, x, 126, 63)["beta_levels"], equal_nan=True)
+    assert not np.allclose(beta, hedge_beta(y, x, 126, "ols"), equal_nan=True)
+
+
+def test_bake_skips_only_setups_that_repeat_another_and_counts_what_it_walks(monkeypatch):
+    """An untradable input is walked at one hedge, and a levels hedge over the signal's own
+    window drops the portfolio basis's raw, no-sigma-stop configs. Each skip repeats a
+    setup the bake keeps, and bake_size counts exactly what the bake walks."""
+    from oven import engine
+
+    rng = np.random.default_rng(7)
+    n = 1500
+    x = np.cumsum(rng.normal(0, 5, n))
+    ou = np.zeros(n)
+    for i in range(1, n):
+        ou[i] = 0.9 * ou[i - 1] + rng.normal(0, 2)
+    y, dxy = 0.5 * x + ou, np.cumsum(rng.normal(0, 1, n))
+    panel = _panel(y, x)
+    panel.data = panel.data.with_columns(pl.Series("dxy", dxy))
+    # z and raw entries, each with and without a sigma stop: one config of the four is SIGMA_FREE
+    configs = config_grid(z_entries=[2.0], raw_entries=[3.0], reverts=[1.0], max_holds=[20], stops=[0.0, 1.0],
+                          hl_mults=[0.0])
+    walked = []
+    walk = engine._walk_basis
+
+    def counted(name, lookback, hedge_lb, fit, basis, *rest):  # rest[6] is the configs walked
+        walked.append((name, hedge_lb, fit, basis, len(rest[6])))
+        walk(name, lookback, hedge_lb, fit, basis, *rest)
+
+    monkeypatch.setattr(engine, "_walk_basis", counted)
+    bake(panel, ["10y", "dxy"], lookbacks=[126], hedge_lookbacks=[63, 126], configs=configs,
+         hedge_fits=["ols", "levels"])
+
+    assert {w[:4] for w in walked if w[0] == "dxy"} == {("dxy", 63, "ols", "levels")}
+    assert [w[4] for w in walked if w[1:4] == (126, "levels", "portfolio")] == [3]
+    size = engine.bake_size(["10y", "dxy"], [126], [63, 126], ["ols", "levels"], engine.BASES, 4, 1)
+    assert size == (sum(w[4] for w in walked), 1 + 3 * 4) == (35, 13)
+
+    def trades(xs, hedge_lb, fit, basis, hedge):
+        arrays = engine.model_arrays(y, xs, 126, hedge_lb, fit)
+        return walk_model(y, xs, arrays, configs, hedge, basis=basis, lookback=126)[0]
+
+    def by_config(rows, config):
+        return rows[rows[:, CONFIG] == config]
+
+    # the skipped portfolio config (raw, no stop) trades the levels basis's trades
+    sigma_free = int(np.flatnonzero(configs.select(engine.SIGMA_FREE).to_series().to_numpy())[0])
+    on_levels, on_portfolio = (trades(x, 126, "levels", b, 1.0) for b in ("levels", "portfolio"))
+    assert len(by_config(on_levels, sigma_free))
+    assert np.allclose(by_config(on_levels, sigma_free), by_config(on_portfolio, sigma_free))
+    # dxy's hedge changes nothing: the skipped hedges trade the walked one's trades
+    kept = trades(dxy, 63, "ols", "levels", 0.0)
+    assert len(kept)
+    for hedge_lb, fit in [(63, "levels"), (126, "ols"), (126, "levels")]:
+        assert np.allclose(trades(dxy, hedge_lb, fit, "levels", 0.0), kept)
