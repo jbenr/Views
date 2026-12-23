@@ -15,7 +15,7 @@ variables override these values. No credentials are needed in this file.
    `VIEWS_IB_CLIENT_ID` in the shell launching the dashboard. Set
    `VIEWS_IB_ACCOUNT` if the login has multiple accounts. Paper TWS usually
    uses 7497; paper Gateway usually uses 4002. Check the actual API settings.
-4. Launch `python -m dashboard.app`, open **Portfolio**, and click
+4. Launch `python signal`, open **Portfolio**, and click
    **Connect IBKR**. No network request occurs on page load.
 
 **Connect IBKR** (`execution/session.py`) holds one read-only connection for

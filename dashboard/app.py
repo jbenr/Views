@@ -16,7 +16,7 @@ button also trigger a re-render, but touch neither the DB nor the ledger --
 they just re-slice/re-page what's already cached.
 
     python -m dashboard.registry --promote book.curve.tens_10s30s
-    mamba run -n 2s10s python -m dashboard.app
+    mamba run -n 2s10s python signal
     open http://127.0.0.1:8052
 
 See README.md for the full workflow.
@@ -761,14 +761,14 @@ def _trade_table_section(
     Keeping all buttons outside ``trade-table-*`` matters: replacing a Dash
     callback input can trigger dependent callbacks as it is reinserted. The
     pager therefore only replaces rows and its caption, never chart controls.
+    The controls are drawn even with no trades: the card's Ref callback reads
+    them, and the browser won't run it while any is missing.
     """
     table = html.Div(
         _trade_table_block(closed_rows, page, open_row, size),
         id=_pid("trade-table", signal_id),
     )
     n = len(closed_rows)
-    if n == 0 and open_row is None:
-        return table
     small = {**_btn_style(), "padding": "2px 8px", "fontSize": 11}  # the Oven's pager buttons
     return html.Div([
         table,
@@ -1536,7 +1536,7 @@ def _card(row: dict, phone: bool = False) -> html.Div:
                     html.Div([_heading("TRADES", "full model history · newest first"),
                     _trade_table_section(
                         trade_data["closed"], 0, trade_data["open"], signal_id, trade_data["size"],
-                    ) if trade_data is not None else html.Div()], className="sd-deep-view sd-deep-performance"),
+                    ) if trade_data is not None else _trade_table_section([], 0, None, signal_id)], className="sd-deep-view sd-deep-performance"),
                     html.Div(months, id=_pid("card-months", signal_id), style={"marginTop": 14},
                              className="sd-deep-view sd-deep-performance"),
                     html.Div(extra, id=_pid("card-extra", signal_id)),
@@ -1981,7 +1981,7 @@ def build_app() -> dash.Dash:
 app = build_app()
 
 
-if __name__ == "__main__":
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8052)
     parser.add_argument("--host", default="127.0.0.1")
@@ -2003,3 +2003,7 @@ if __name__ == "__main__":
     utils.helpers.hold_wsl()
     app._ra_debug = args.debug
     run(app, port=args.port, host=args.host, reload=args.reload)
+
+
+if __name__ == "__main__":
+    main()

@@ -27,12 +27,12 @@ python -m dashboard.registry --list
 python -m dashboard.registry --remove book.curve.twos_10s30s::ou430_e09
 
 # 3. open the dashboard
-mamba run -n 2s10s python -m dashboard.app
+mamba run -n 2s10s python signal
 # http://127.0.0.1:8052
 
 # while working on the dashboard: automatically restart and refresh the browser
 # when Python, CSS, or JavaScript changes
-python -m dashboard.app --host raptor --reload
+python signal --host raptor --reload
 ```
 
 ## What the two buttons do

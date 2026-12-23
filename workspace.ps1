@@ -126,7 +126,7 @@ function Ensure-Window([string]$session, [string]$window, [int]$port, [string]$c
 # tmux sessions: "views" runs the three apps (clear their ports first), the other two are plain 2s10s shells
 tmux has-session -t views 2>$null
 if ($LASTEXITCODE -ne 0) { 8052, 8053, 8054 | ForEach-Object { Stop-Port $_ } }
-Ensure-Session views signal 'python -m dashboard.app --host raptor --reload'
+Ensure-Session views signal 'python signal --host raptor --reload'
 Ensure-Window views research 8053 'python -m research.app --host raptor --port 8053 --reload'
 Ensure-Window views oven 8054 'python -m oven --host raptor --port 8054 --reload'
 Ensure-Session jd5tothesupie jd5tothesupie

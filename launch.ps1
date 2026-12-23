@@ -3,9 +3,9 @@
 
 $Session = 'views'
 $Apps = @(
-    @{ Name = 'signal';   Port = 8052; Module = 'dashboard.app' }
-    @{ Name = 'research'; Port = 8053; Module = 'research.app' }
-    @{ Name = 'oven';     Port = 8054; Module = 'oven' }
+    @{ Name = 'signal';   Port = 8052; Run = 'signal' }
+    @{ Name = 'research'; Port = 8053; Run = '-m research.app' }
+    @{ Name = 'oven';     Port = 8054; Run = '-m oven' }
 )
 
 foreach ($app in $Apps) {
@@ -14,7 +14,7 @@ foreach ($app in $Apps) {
         continue
     }
     # Base64-encoded because psmux splits a command on ';' and drops quoted strings
-    $command = "mamba activate 2s10s; python -m $($app.Module) --host raptor --port $($app.Port) --reload"
+    $command = "mamba activate 2s10s; python $($app.Run) --host raptor --port $($app.Port) --reload"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
     $shell = 'pwsh', '-NoLogo', '-NoExit', '-EncodedCommand', $encoded
 

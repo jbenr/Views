@@ -803,3 +803,19 @@ def test_input_chart_renders_the_strategy_feature_series():
     encoded = input_chart(data, "input_x", window_bars=21)
 
     assert base64.b64decode(encoded).startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_a_card_with_no_data_yet_has_everything_its_ref_callback_needs(monkeypatch, tmp_path):
+    """A just-promoted signal's card is drawn before its first pull. The browser drops a
+    callback whose components aren't all on the page, which left its Ref button dead."""
+    app = _load_app_module(monkeypatch, tmp_path)
+    empty = [html_ids["type"] for html_ids in _component_ids(app._trade_table_section([], 0, None, "new"))
+             if isinstance(html_ids, dict)]
+    assert {"trade-table", "trades-status", "snap"} <= set(empty)
+
+    monkeypatch.setattr(app, "_card_sections", lambda *_a, **_k: (None, None, None, None, None))
+    monkeypatch.setattr(app, "_display_name", lambda _row: "new")
+    card = {i["type"] for i in _component_ids(app._card({"signal_id": "new", "module": "new"})) if isinstance(i, dict)}
+    needs = {"ref", "snap", "window", "snap-range", "trades-page", "trades-data", "trade-table", "trades-status",
+             "card-summary", "card-charts", "card-months", "card-extra", *(f"window-{k}" for k in app.WINDOW_PRESETS)}
+    assert needs <= card
